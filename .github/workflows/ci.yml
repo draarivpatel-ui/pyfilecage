@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -26,9 +29,11 @@ jobs:
         run: python -m unittest discover -s tests
       - name: CLI smoke test
         run: |
+          smoke_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyfilecage-ci-smoke.XXXXXX")
+          export SMOKE_DIR="$smoke_dir"
           python - <<'PY'
+          import os
           import struct
-          import tempfile
           from pathlib import Path
           png = (
               b"\x89PNG\r\n\x1a\n"
@@ -38,11 +43,11 @@ jobs:
               + struct.pack(">I", 0) + b"IDAT\x00\x00\x00\x00"
               + struct.pack(">I", 0) + b"IEND\x00\x00\x00\x00"
           )
-          path = Path(tempfile.gettempdir()) / "pyfilecage-ci-smoke.png"
+          path = Path(os.environ["SMOKE_DIR"]) / "smoke.png"
           path.write_bytes(png)
           print(path)
           PY
-          pyfilecage inspect /tmp/pyfilecage-ci-smoke.png --preset images-safe --json
+          pyfilecage inspect "$SMOKE_DIR/smoke.png" --preset images-safe --json
           python -m pyfilecage --version
       - name: Build wheel and sdist
         run: python -m build

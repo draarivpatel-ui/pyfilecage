@@ -9,7 +9,7 @@ rejects executable and active content, detects common polyglots, and produces a
 safe storage filename.
 
 The package has no runtime dependencies and does not use `libmagic`, Pillow,
-a subprocess, or a native image decoder. The source checkout contains 825 deterministic
+a subprocess, or a native image decoder. The source checkout contains 835 deterministic
 stdlib `unittest` tests.
 
 ## Publication status
@@ -64,7 +64,7 @@ file is harmless in every possible viewer.
 | PNG, JPEG, GIF, WebP, and BMP pixel floods and decompression bombs | CWE-400 | Width, height, and total pixels are read from binary headers and capped before any image decoder is invoked. Defaults are 10000 x 10000 and 25,000,000 pixels. |
 | Malformed JPEG marker loops and truncated image headers | CWE-400 | The marker walker is iterative, bounded, monotonic, and rejects impossible lengths. |
 | Unknown binary content | CWE-434 | Strict UTF-8 and magic-byte detection fail closed unless unknown types are explicitly enabled. |
-| FIFOs, devices, sockets, directories, symlinks, executable-mode files, and oversized paths | CWE-59, CWE-400, CWE-434 | Path validation uses `os.lstat`, regular-file checks, conditional `O_NOFOLLOW` and `O_NONBLOCK`, descriptor `os.fstat`, POSIX executable-mode rejection, size checks before reading, and a post-read stability check. |
+| FIFOs, devices, sockets, directories, symlinks, executable-mode files, and oversized paths | CWE-59, CWE-400, CWE-434 | Path validation canonicalizes the root-owned macOS `/var` and `/tmp` compatibility aliases, rejects final and intermediate symlinks, uses descriptor-relative component opens with `O_NOFOLLOW` where POSIX supports them, fail-closed component inspection, regular-file checks, conditional `O_NONBLOCK`, descriptor `os.fstat`, POSIX executable-mode rejection, size checks before reading, and a post-read stability check. |
 | Memory exhaustion through framework upload streams | CWE-400 | `validate_file_obj` never calls an unbounded `read()`. It reads at most `max_bytes + 1` bytes in bounded chunks. |
 | Terminal control and bidirectional-text injection through filenames in CLI output | CWE-117 | The CLI removes terminal control characters and Unicode bidi controls before printing names. |
 
@@ -175,8 +175,9 @@ def flask_avatar():
 ```
 
 For a bytes object already in memory, use `validate_upload`. For an existing
-server-side path, use `validate_file_path` so symlink, device, FIFO, executable
-mode, and size checks happen before content validation.
+server-side path, use `validate_file_path` so final and intermediate symlinks,
+devices, FIFOs, executable-mode files, and oversized files are rejected before
+content validation.
 
 ## Presets
 
@@ -316,10 +317,18 @@ unbounded `read()` call is ever made.
 
 ### `validate_file_path(path, policy=None)`
 
-Validates an existing regular file. The function rejects symlinks, non-regular
-files, oversized files before reading, POSIX executable-mode files, and paths
-that change while being inspected. It does not print or return the inspected
-path in findings.
+Validates an existing regular file. The function rejects final and intermediate
+symlinks, non-regular files, oversized files before reading, POSIX executable
+mode files, and paths that change while being inspected. Where POSIX supports
+descriptor-relative opens, every component and the final file are opened with
+`dir_fd` plus `O_NOFOLLOW`, so replacing a parent after inspection cannot
+redirect the open. The final component must inspect as a regular file before
+its open is attempted, and the opened descriptor is checked again. Component
+inspection errors fail closed. On macOS the
+root-owned `/var` and `/tmp` compatibility aliases are canonicalized before
+component inspection so system temporary directories remain usable; symlinks
+below those prefixes are still rejected. It does not print or return the
+inspected path in findings.
 
 ### `sanitize_filename(name, max_bytes=255)` and `assert_safe_filename(name, max_bytes=255)`
 
@@ -361,7 +370,7 @@ report for a clean name and raises `FileCageError` for hostile input.
 | `FILECAGE_SVG_XXE` | SVG contains DOCTYPE or ENTITY declarations. |
 | `FILECAGE_FILENAME_*` | Filename is empty, relative, too long, controlled, bidi-spoofed, format-spoofed, path-bearing, unsafe, reserved, trailing-normalized, or double-extended. |
 | `FILECAGE_PATH_UNSAFE` | Path contains a NUL byte. |
-| `FILECAGE_PATH_SYMLINK` | Path is a symbolic link. |
+| `FILECAGE_PATH_SYMLINK` | Path or an intermediate component is a symbolic link. |
 | `FILECAGE_PATH_NOT_REGULAR` | Path is not a regular file. |
 | `FILECAGE_PATH_TOO_LARGE` | Path size exceeds the cap before reading. |
 | `FILECAGE_PATH_IO_ERROR` | Path cannot be opened, read, or kept stable during validation. |

@@ -1,11 +1,13 @@
 """Core upload validation, safe path validation, and bounded stream validation."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat as stat_module
+import sys
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, List, Optional, Tuple
 
 from ._util import normalize_bytes
 from .errors import ERROR, invalid_input
@@ -15,6 +17,15 @@ from .models import ValidationResult, make_finding
 from .policy import MIME_TOKEN_RE, Policy, merge_policy, normalize_policy
 from .scanners import scan_active_and_polyglot
 from .sniff import sniff_file_type
+
+_POSIX_NOFOLLOW_DIR_FD_OPEN = (
+    os.name == "posix"
+    and hasattr(os, "O_NOFOLLOW")
+    and os.open in getattr(os, "supports_dir_fd", set())
+    and os.stat in getattr(os, "supports_dir_fd", set())
+    and os.stat in getattr(os, "supports_follow_symlinks", set())
+)
+
 
 MIME_ALIAS_GROUPS = (
     ("image/jpeg", "image/jpg", "image/pjpeg"),
@@ -326,12 +337,198 @@ def _stat_time_ns(stat_result, name: str) -> int:
     return int(getattr(stat_result, name) * 1000000000)
 
 
+def _canonicalize_macos_system_alias(path_value: str) -> str:
+    if sys.platform != "darwin" or not path_value.startswith("/"):
+        return path_value
+    aliases = {
+        "/tmp": "/private/tmp",
+        "/var": "/private/var",
+    }
+    for alias, expected_target in aliases.items():
+        if path_value != alias and not path_value.startswith(alias + "/"):
+            continue
+        try:
+            info = os.lstat(alias)
+        except OSError:
+            continue
+        if (
+            stat_module.S_ISLNK(info.st_mode)
+            and info.st_uid == 0
+            and os.path.realpath(alias) == expected_target
+        ):
+            return expected_target + path_value[len(alias):]
+    return path_value
+
+
+def _first_symlink_component(path_value: str) -> Tuple[Optional[str], bool]:
+    separator = os.sep
+    if os.name == "nt":
+        separator = "\\"
+        path_value = path_value.replace("/", separator)
+    drive, tail = os.path.splitdrive(path_value)
+    absolute = tail.startswith(separator)
+    parts = [part for part in tail.split(separator) if part not in ("", ".")]
+    if absolute:
+        current = drive + separator
+    elif drive:
+        current = drive
+    else:
+        current = ""
+    for part in parts:
+        current = os.path.join(current, part) if current else part
+        try:
+            info = os.lstat(current)
+        except (OSError, ValueError):
+            return None, True
+        if stat_module.S_ISLNK(info.st_mode):
+            return current, False
+    return None, False
+
+
+def _component_open_flags(final: bool) -> int:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    if final:
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    else:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    return flags
+
+
+def _posix_path_parts(path_value: str) -> Tuple[bool, List[str]]:
+    absolute = path_value.startswith(os.sep)
+    parts = [part for part in path_value.split(os.sep) if part != ""]
+    return absolute, parts
+
+
+def _open_path_nofollow(path_value: str):
+    absolute, parts = _posix_path_parts(path_value)
+    anchor = os.sep if absolute else os.curdir
+    fd = None
+    next_fd = None
+    transferred = False
+    try:
+        fd = os.open(anchor, _component_open_flags(False))
+        for index, part in enumerate(parts):
+            final = index == len(parts) - 1
+            try:
+                component_stat = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except OSError as exc:
+                return None, exc, None
+            if stat_module.S_ISLNK(component_stat.st_mode):
+                return None, OSError(errno.ELOOP, "path component is a symbolic link", part), None
+            if not final and not stat_module.S_ISDIR(component_stat.st_mode):
+                return None, OSError(errno.ENOTDIR, "path component is not a directory", part), None
+            if final and not stat_module.S_ISREG(component_stat.st_mode):
+                return None, None, component_stat
+            try:
+                next_fd = os.open(part, _component_open_flags(final), dir_fd=fd)
+            except OSError as exc:
+                return None, exc, None
+            try:
+                opened_component_stat = os.fstat(next_fd)
+            except OSError as exc:
+                return None, exc, None
+            if (
+                opened_component_stat.st_dev != component_stat.st_dev
+                or opened_component_stat.st_ino != component_stat.st_ino
+            ):
+                return None, OSError(errno.EIO, "path component changed during inspection", part), None
+            previous_fd = fd
+            fd = next_fd
+            next_fd = None
+            os.close(previous_fd)
+        transferred = True
+        return fd, None, None
+    except OSError as exc:
+        return None, exc, None
+    finally:
+        if not transferred:
+            if next_fd is not None:
+                owned_fd = next_fd
+                next_fd = None
+                try:
+                    os.close(owned_fd)
+                except OSError:
+                    pass
+            if fd is not None:
+                owned_fd = fd
+                fd = None
+                try:
+                    os.close(owned_fd)
+                except OSError:
+                    pass
+
+
+def _validate_opened_file(
+    path_value: str,
+    normalized_policy: Policy,
+    fd: int,
+    opened_stat,
+    trailing_separator: bool = False,
+) -> ValidationResult:
+    if trailing_separator and stat_module.S_ISREG(opened_stat.st_mode):
+        return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file path could not be inspected")])
+    if not stat_module.S_ISREG(opened_stat.st_mode):
+        return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_NOT_REGULAR"], "path is not a regular file", {"actual": "non-regular"})], opened_stat.st_size)
+    if opened_stat.st_size > normalized_policy.max_bytes:
+        return _path_failure(path_value, normalized_policy, [
+            make_finding(ERROR["PATH_TOO_LARGE"], "file exceeds the maximum byte size before reading", {
+                "limit": normalized_policy.max_bytes,
+                "actual": opened_stat.st_size,
+            }),
+            make_finding(ERROR["MAX_BYTES"], "file exceeds the maximum byte size", {
+                "limit": normalized_policy.max_bytes,
+                "actual": opened_stat.st_size,
+            }),
+        ], opened_stat.st_size)
+
+    size = opened_stat.st_size
+    before_meta = (
+        opened_stat.st_size,
+        _stat_time_ns(opened_stat, "st_mtime"),
+        _stat_time_ns(opened_stat, "st_ctime"),
+        opened_stat.st_ino,
+        opened_stat.st_dev,
+    )
+    chunks = []
+    total = 0
+    cap = size + 1
+    while total < cap:
+        chunk = os.read(fd, min(65536, cap - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    final_stat = os.fstat(fd)
+    final_meta = (
+        final_stat.st_size,
+        _stat_time_ns(final_stat, "st_mtime"),
+        _stat_time_ns(final_stat, "st_ctime"),
+        final_stat.st_ino,
+        final_stat.st_dev,
+    )
+    if total != size or final_stat.st_size != size or final_meta != before_meta:
+        return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file changed or truncated while it was being read", {"actual": "unstable-read"})], size)
+    executable_mode = os.name != "nt" and (opened_stat.st_mode & 0o111) != 0
+    return _validate_upload_internal({
+        "bytes": b"".join(chunks),
+        "filename": _path_basename(path_value),
+        "content_type": None,
+    }, normalized_policy, {"executable_mode": executable_mode})
+
+
 def validate_file_path(file_path: Any, policy: Any = None) -> ValidationResult:
     """Safely validate an existing regular file without following symlinks.
 
-    The size cap is enforced before reading. Reads are bounded by the verified
-    pre-open size plus one byte so growth, shrinkage, and metadata changes are
-    treated as validation failures rather than trusted input.
+    Every component of the supplied path is checked, not only the final file.
+    On POSIX systems with descriptor-relative opens, the walk and the final
+    open use ``dir_fd`` plus ``O_NOFOLLOW`` so a replaced parent cannot redirect
+    validation after inspection. On macOS the root-owned ``/var`` and ``/tmp``
+    compatibility aliases are canonicalized first so system temporary
+    directories remain usable. The size cap is enforced before reading. Reads
+    are bounded by the verified pre-read size plus one byte so growth,
+    shrinkage, and metadata changes are treated as validation failures rather
+    than trusted input.
     """
     normalized_policy = normalize_policy(policy)
     try:
@@ -342,76 +539,67 @@ def validate_file_path(file_path: Any, policy: Any = None) -> ValidationResult:
         invalid_input("file_path must be a non-empty string or path-like object", "file_path")
     if "\x00" in path_value:
         return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_UNSAFE"], "file path contains a NUL byte")])
-
-    try:
-        initial_stat = os.lstat(path_value)
-    except (OSError, ValueError):
-        return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file path could not be inspected")])
-    if stat_module.S_ISLNK(initial_stat.st_mode):
-        return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_SYMLINK"], "symbolic links are rejected", {"actual": "symlink"})], initial_stat.st_size)
-    if not stat_module.S_ISREG(initial_stat.st_mode):
-        return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_NOT_REGULAR"], "path is not a regular file", {"actual": "non-regular"})], initial_stat.st_size)
-    if initial_stat.st_size > normalized_policy.max_bytes:
-        return _path_failure(path_value, normalized_policy, [
-            make_finding(ERROR["PATH_TOO_LARGE"], "file exceeds the maximum byte size before reading", {
-                "limit": normalized_policy.max_bytes,
-                "actual": initial_stat.st_size,
-            }),
-            make_finding(ERROR["MAX_BYTES"], "file exceeds the maximum byte size", {
-                "limit": normalized_policy.max_bytes,
-                "actual": initial_stat.st_size,
-            }),
-        ], initial_stat.st_size)
+    path_value = _canonicalize_macos_system_alias(path_value)
 
     fd = None
     try:
-        flags = os.O_RDONLY
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        flags |= getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path_value, flags)
-        opened_stat = os.fstat(fd)
-        if not stat_module.S_ISREG(opened_stat.st_mode):
-            return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_NOT_REGULAR"], "opened path is not a regular file", {"actual": "non-regular"})], opened_stat.st_size)
-        if (
-            opened_stat.st_size != initial_stat.st_size
-            or opened_stat.st_dev != initial_stat.st_dev
-            or opened_stat.st_ino != initial_stat.st_ino
-        ):
-            return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file changed while it was being validated", {"actual": "identity-change"})], opened_stat.st_size)
+        if _POSIX_NOFOLLOW_DIR_FD_OPEN:
+            fd, open_error, preopen_stat = _open_path_nofollow(path_value)
+            if open_error is not None:
+                if open_error.errno == errno.ELOOP:
+                    return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_SYMLINK"], "path or an intermediate path component is a symbolic link", {"actual": "symlink"})])
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file path could not be inspected or opened safely")])
+            if preopen_stat is not None:
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_NOT_REGULAR"], "path is not a regular file", {"actual": "non-regular"})], preopen_stat.st_size)
+            if fd is None:
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file path could not be inspected or opened safely")])
+            opened_stat = os.fstat(fd)
+        else:
+            try:
+                initial_stat = os.lstat(path_value)
+            except (OSError, ValueError):
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file path could not be inspected")])
+            if stat_module.S_ISLNK(initial_stat.st_mode):
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_SYMLINK"], "symbolic links are rejected", {"actual": "symlink"})], initial_stat.st_size)
+            if not stat_module.S_ISREG(initial_stat.st_mode):
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_NOT_REGULAR"], "path is not a regular file", {"actual": "non-regular"})], initial_stat.st_size)
+            symlink_component, inspection_failed = _first_symlink_component(path_value)
+            if inspection_failed:
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "a path component could not be inspected safely")], initial_stat.st_size)
+            if symlink_component is not None:
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_SYMLINK"], "an intermediate path component is a symbolic link", {"actual": "symlink"})], initial_stat.st_size)
+            if initial_stat.st_size > normalized_policy.max_bytes:
+                return _path_failure(path_value, normalized_policy, [
+                    make_finding(ERROR["PATH_TOO_LARGE"], "file exceeds the maximum byte size before reading", {
+                        "limit": normalized_policy.max_bytes,
+                        "actual": initial_stat.st_size,
+                    }),
+                    make_finding(ERROR["MAX_BYTES"], "file exceeds the maximum byte size", {
+                        "limit": normalized_policy.max_bytes,
+                        "actual": initial_stat.st_size,
+                    }),
+                ], initial_stat.st_size)
 
-        size = opened_stat.st_size
-        before_meta = (
-            opened_stat.st_size,
-            _stat_time_ns(opened_stat, "st_mtime"),
-            _stat_time_ns(opened_stat, "st_ctime"),
-            opened_stat.st_ino,
-            opened_stat.st_dev,
+            flags = os.O_RDONLY
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path_value, flags)
+            opened_stat = os.fstat(fd)
+            if (
+                opened_stat.st_size != initial_stat.st_size
+                or opened_stat.st_dev != initial_stat.st_dev
+                or opened_stat.st_ino != initial_stat.st_ino
+            ):
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file changed while it was being validated", {"actual": "identity-change"})], opened_stat.st_size)
+
+        trailing_separator = len(path_value) > 1 and path_value.endswith(os.sep)
+        return _validate_opened_file(
+            path_value,
+            normalized_policy,
+            fd,
+            opened_stat,
+            trailing_separator=trailing_separator,
         )
-        chunks = []
-        total = 0
-        cap = size + 1
-        while total < cap:
-            chunk = os.read(fd, min(65536, cap - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        final_stat = os.fstat(fd)
-        final_meta = (
-            final_stat.st_size,
-            _stat_time_ns(final_stat, "st_mtime"),
-            _stat_time_ns(final_stat, "st_ctime"),
-            final_stat.st_ino,
-            final_stat.st_dev,
-        )
-        if total != size or final_stat.st_size != size or final_meta != before_meta:
-            return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file changed or truncated while it was being read", {"actual": "unstable-read"})], size)
-        executable_mode = os.name != "nt" and (opened_stat.st_mode & 0o111) != 0
-        return _validate_upload_internal({
-            "bytes": b"".join(chunks),
-            "filename": _path_basename(path_value),
-            "content_type": None,
-        }, normalized_policy, {"executable_mode": executable_mode})
     except (OSError, ValueError):
         return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file could not be opened or read safely")])
     finally:

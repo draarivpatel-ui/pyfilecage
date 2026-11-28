@@ -137,6 +137,18 @@ class PackagingMetadataHygieneTest(unittest.TestCase):
 
 
 class WorkflowHygieneTest(unittest.TestCase):
+    def test_workflow_level_token_permissions_are_read_only(self):
+        for name in ("ci.yml", "publish.yml"):
+            text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+            header = text.split("\njobs:\n", 1)[0]
+            self.assertIn("permissions:\n  contents: read\n", header, name)
+
+    def test_ci_smoke_file_uses_per_job_tempdir(self):
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("/tmp/pyfilecage-ci-smoke.png", text)
+        self.assertIn("mktemp -d", text)
+        self.assertIn("RUNNER_TEMP", text)
+
     def test_publish_uses_oidc_and_not_static_token(self):
         text = (ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
         self.assertIn("id-token: write", text)

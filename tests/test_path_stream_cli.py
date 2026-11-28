@@ -8,10 +8,18 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import ascii_bytes, bmp, case_methods, gif, has_finding, jpeg, png, validate, webp_vp8
 from pyfilecage import FileCage, FileCageError, validate_file_obj, validate_file_path
+import pyfilecage.validation as validation_module
 from pyfilecage.cli import main, neutralize_terminal, parse_args
+
+
+_REQUIRES_DIR_FD = unittest.skipUnless(
+    validation_module._POSIX_NOFOLLOW_DIR_FD_OPEN,
+    "descriptor-relative path opens unsupported",
+)
 
 
 class RecordingStream:
@@ -113,6 +121,19 @@ class PathValidationTest(unittest.TestCase):
         self.assertTrue(result.allowed, [item.to_dict() for item in result.findings])
         self.assertEqual(result.detected_format, "png")
 
+    def test_terminal_dot_does_not_open_preceding_regular_file(self):
+        path = self.write("regular_file", png())
+        result = validate_file_path(
+            str(path) + "/.",
+            {"filename_action": "sanitize", "require_extension": False},
+        )
+        self.assertFalse(result.allowed)
+        self.assertIsNone(result.sha256)
+        self.assertTrue(
+            has_finding(result, "FILECAGE_PATH_IO_ERROR")
+            or has_finding(result, "FILECAGE_PATH_NOT_REGULAR")
+        )
+
     def test_pathlike_object_supported(self):
         result = validate_file_path(self.write("image.png", png()))
         self.assertTrue(result.allowed)
@@ -143,6 +164,195 @@ class PathValidationTest(unittest.TestCase):
         self.assertTrue(has_finding(result, "FILECAGE_PATH_SYMLINK"))
         self.assertFalse(result.allowed)
 
+    def test_intermediate_symlink_rejected(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        linkparent = self.root / "linkparent"
+        try:
+            linkparent.symlink_to(real, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        result = validate_file_path(linkparent / "target.png")
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_SYMLINK"))
+        self.assertFalse(result.allowed)
+
+    @_REQUIRES_DIR_FD
+    def test_component_open_error_fails_closed(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        original_open = os.open
+
+        def open_wrapper(path, flags, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and path == "real":
+                raise PermissionError(13, "injected component inspection failure")
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch("pyfilecage.validation.os.open", side_effect=open_wrapper):
+            result = validate_file_path(target)
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_IO_ERROR"))
+        self.assertFalse(result.allowed)
+
+    @_REQUIRES_DIR_FD
+    def test_component_stat_error_fails_closed(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        original_stat = os.stat
+
+        def stat_wrapper(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and path == "real":
+                raise PermissionError(13, "injected component inspection failure")
+            return original_stat(path, *args, **kwargs)
+
+        with mock.patch("pyfilecage.validation.os.stat", side_effect=stat_wrapper):
+            result = validate_file_path(target)
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_IO_ERROR"))
+        self.assertFalse(result.allowed)
+
+    @_REQUIRES_DIR_FD
+    def test_unencodable_component_closes_owned_descriptors(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        original_open = os.open
+        original_close = os.close
+        original_stat = os.stat
+        live_fds = set()
+
+        def open_wrapper(path, flags, *args, **kwargs):
+            fd = original_open(path, flags, *args, **kwargs)
+            live_fds.add(fd)
+            return fd
+
+        def close_wrapper(fd):
+            original_close(fd)
+            live_fds.discard(fd)
+
+        def stat_wrapper(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and path == "real":
+                raise UnicodeEncodeError("utf-8", str(path), 0, 1, "injected unencodable component")
+            return original_stat(path, *args, **kwargs)
+
+        try:
+            with mock.patch("pyfilecage.validation.os.close", side_effect=close_wrapper), \
+                 mock.patch("pyfilecage.validation.os.open", side_effect=open_wrapper), \
+                 mock.patch("pyfilecage.validation.os.stat", side_effect=stat_wrapper):
+                result = validate_file_path(target)
+        finally:
+            leaked = sorted(live_fds)
+            for fd in leaked:
+                try:
+                    original_close(fd)
+                except OSError:
+                    pass
+                live_fds.discard(fd)
+
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_IO_ERROR"))
+        self.assertFalse(result.allowed)
+        self.assertEqual(leaked, [])
+
+    @_REQUIRES_DIR_FD
+    def test_close_error_does_not_retry_retired_parent_descriptor(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        original_open = os.open
+        original_close = os.close
+        open_fds = []
+        close_calls = []
+        live_fds = set()
+        retired_fd = None
+        fd_following_retired = None
+
+        def open_wrapper(path, flags, *args, **kwargs):
+            fd = original_open(path, flags, *args, **kwargs)
+            open_fds.append(fd)
+            live_fds.add(fd)
+            return fd
+
+        def close_wrapper(fd):
+            nonlocal retired_fd, fd_following_retired
+            close_calls.append(fd)
+            if retired_fd is None:
+                retired_fd = fd
+                fd_following_retired = open_fds[-1]
+                original_close(fd)
+                live_fds.discard(fd)
+                raise OSError(4, "injected close error after releasing descriptor")
+            original_close(fd)
+            live_fds.discard(fd)
+
+        try:
+            with mock.patch("pyfilecage.validation.os.close", side_effect=close_wrapper), \
+                 mock.patch("pyfilecage.validation.os.open", side_effect=open_wrapper):
+                result = validate_file_path(target)
+        finally:
+            leaked = sorted(live_fds)
+            for fd in leaked:
+                try:
+                    original_close(fd)
+                except OSError:
+                    pass
+                live_fds.discard(fd)
+
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_IO_ERROR"))
+        self.assertFalse(result.allowed)
+        self.assertIsNotNone(retired_fd)
+        self.assertIsNotNone(fd_following_retired)
+        self.assertEqual(close_calls.count(retired_fd), 1)
+        self.assertIn(fd_following_retired, close_calls)
+        self.assertEqual(leaked, [])
+
+    @_REQUIRES_DIR_FD
+    def test_parent_swap_final_open_is_descriptor_relative(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_target = outside / "target.png"
+        try:
+            os.link(str(target), str(outside_target))
+        except (OSError, AttributeError):
+            self.skipTest("hardlinks unavailable")
+        original_open = os.open
+        final_open_calls = []
+        swapped = False
+
+        def open_wrapper(path, flags, *args, **kwargs):
+            nonlocal swapped
+            is_final = path == "target.png" or path == str(target)
+            if is_final and not swapped:
+                swapped = True
+                moved = self.root / "real-moved"
+                os.rename(str(real), str(moved))
+                try:
+                    real.symlink_to(outside, target_is_directory=True)
+                except (OSError, NotImplementedError):
+                    os.rename(str(moved), str(real))
+                    raise unittest.SkipTest("symlinks unavailable")
+            fd = original_open(path, flags, *args, **kwargs)
+            if is_final:
+                final_open_calls.append((path, dict(kwargs)))
+            return fd
+
+        with mock.patch("pyfilecage.validation.os.open", side_effect=open_wrapper):
+            result = validate_file_path(target)
+        self.assertTrue(result.allowed, [item.to_dict() for item in result.findings])
+        self.assertTrue(final_open_calls)
+        self.assertTrue(any(
+            path == "target.png" and kwargs.get("dir_fd") is not None
+            for path, kwargs in final_open_calls
+        ), final_open_calls)
+
     def test_fifo_rejected(self):
         fifo = self.root / "pipe.png"
         try:
@@ -151,6 +361,26 @@ class PathValidationTest(unittest.TestCase):
             self.skipTest("FIFO unavailable")
         result = validate_file_path(fifo)
         self.assertTrue(has_finding(result, "FILECAGE_PATH_NOT_REGULAR"))
+
+    @_REQUIRES_DIR_FD
+    def test_special_file_rejected_before_final_open(self):
+        fifo = self.root / "pipe.png"
+        try:
+            os.mkfifo(str(fifo))
+        except (OSError, AttributeError):
+            self.skipTest("FIFO unavailable")
+        original_open = os.open
+        final_open_attempts = []
+
+        def open_wrapper(path, flags, *args, **kwargs):
+            if path == "pipe.png" and kwargs.get("dir_fd") is not None:
+                final_open_attempts.append((path, flags, dict(kwargs)))
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch("pyfilecage.validation.os.open", side_effect=open_wrapper):
+            result = validate_file_path(fifo)
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_NOT_REGULAR"))
+        self.assertEqual(final_open_attempts, [])
 
     def test_directory_rejected(self):
         result = validate_file_path(self.root)

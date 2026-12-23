@@ -412,6 +412,9 @@ def decode_css_escapes(text: str) -> str:
 
 
 _CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*))\)", re.IGNORECASE)
+_CSS_IMAGE_SET_RE = re.compile(r"image-set\((?:[^()\"']|\"[^\"]*\"|'[^']*'|\([^()]*\))*\)?", re.IGNORECASE)
+_CSS_STRING_RE = re.compile(r"\"([^\"]*)\"|'([^']*)'")
+_CSS_ACTIVE_URL_PREFIXES = ("http:", "https:", "//", "javascript:", "data:")
 
 
 def scan_svg_css(text: str, add_once) -> None:
@@ -421,8 +424,14 @@ def scan_svg_css(text: str, add_once) -> None:
     for match in _CSS_URL_RE.finditer(decoded):
         raw = match.group(1) if match.group(1) is not None else (match.group(2) if match.group(2) is not None else (match.group(3) or ""))
         value = compact_scheme_value(raw)
-        if value.startswith(("http:", "https:", "//", "javascript:", "data:")):
+        if value.startswith(_CSS_ACTIVE_URL_PREFIXES):
             add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS references a remote or active resource", {"pattern": "css-external-url"})
+    # image-set() also loads plain quoted strings as image URLs.
+    for match in _CSS_IMAGE_SET_RE.finditer(decoded):
+        for string in _CSS_STRING_RE.finditer(match.group(0)):
+            value = compact_scheme_value(string.group(1) if string.group(1) is not None else string.group(2))
+            if value.startswith(_CSS_ACTIVE_URL_PREFIXES):
+                add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS references a remote or active resource", {"pattern": "css-external-url"})
 
 
 def scan_svg_active_content(data: bytes) -> List[Finding]:

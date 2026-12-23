@@ -136,6 +136,8 @@ SVG_CSS_CASES = [
     ("CSS-escaped external url", "rect { fill: u\\72 l(https://example.invalid/a.png) }"),
     ("javascript CSS url", "rect { fill: url(javascript:alert(1)) }"),
     ("data CSS url", "rect { fill: url(data:image/png;base64,x) }"),
+    ("image-set string", 'rect { background: image-set("https://example.invalid/a.png" 1x) }'),
+    ("prefixed image-set string", "rect { background: -webkit-image-set('//example.invalid/a.png' 1x, url(b.png) 2x) }"),
 ]
 
 
@@ -154,6 +156,10 @@ class SvgTargetedTest(unittest.TestCase):
     def test_foreignobject_rejected(self):
         result = validate_svg(svg('<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject>'))
         self.assertTrue(any(getattr(item, "pattern", None) == "foreignObject" for item in result.findings))
+
+    def test_local_image_set_allowed(self):
+        result = validate_svg(svg('<style>rect { background: image-set("a.png" 1x, url(b.png) 2x) }</style><rect/>'))
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
 
     def test_mixed_case_foreignobject_rejected(self):
         self.assertTrue(has_finding(validate_svg(svg("<foreignobject><div>x</div></foreignobject>")), "FILECAGE_SVG_ACTIVE_CONTENT"))

@@ -458,7 +458,8 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
     if re.search(r"<!entity\b", text, re.IGNORECASE):
         add_once(ERROR["SVG_XXE"], "SVG contains an entity declaration", {"pattern": "entity"})
 
-    remote_reference_elements = {"use", "image", "feimage"}
+    remote_reference_elements = {"use", "image", "feimage", "link"}
+    remote_reference_attributes = {"src", "srcset", "data", "poster"}
     animation_elements = {"set", "animate", "animatetransform", "animatemotion"}
     for tag in scan_xml_tags(text):
         element_name = local_xml_name(tag.name)
@@ -482,6 +483,11 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains an active href scheme", {"pattern": value.split(":", 1)[0] + "-href"})
                 if not tag.processing and element_name in remote_reference_elements and value.startswith(("http:", "https:", "//")):
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG element references a remote resource", {"pattern": "remote-" + element_name})
+            if not tag.processing and attribute["localName"] in remote_reference_attributes:
+                # XHTML elements can appear directly inside SVG; srcset holds a list of URLs.
+                values = attribute["value"].split(",") if attribute["localName"] == "srcset" else [attribute["value"]]
+                if any(compact_scheme_value(value).startswith(("http:", "https:", "//")) for value in values):
+                    add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG element references a remote resource", {"pattern": "remote-" + attribute["localName"]})
 
         if not tag.processing and element_name in animation_elements:
             attribute_name = next((attribute for attribute in attributes if attribute["name"] == "attributename"), None)

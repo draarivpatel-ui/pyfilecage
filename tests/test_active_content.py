@@ -157,6 +157,20 @@ class SvgTargetedTest(unittest.TestCase):
         result = validate_svg(svg('<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject>'))
         self.assertTrue(any(getattr(item, "pattern", None) == "foreignObject" for item in result.findings))
 
+    def test_remote_xhtml_resources_rejected(self):
+        for body in (
+            '<h:img xmlns:h="http://www.w3.org/1999/xhtml" src="https://example.invalid/a.png"/>',
+            '<h:img xmlns:h="http://www.w3.org/1999/xhtml" srcset="a.png 1x, //example.invalid/b.png 2x"/>',
+            '<h:video xmlns:h="http://www.w3.org/1999/xhtml" poster="http://example.invalid/a.png"/>',
+            '<h:link xmlns:h="http://www.w3.org/1999/xhtml" rel="stylesheet" href="https://example.invalid/a.css"/>',
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(has_finding(validate_svg(svg(body)), "FILECAGE_SVG_ACTIVE_CONTENT"))
+
+    def test_local_xhtml_image_allowed(self):
+        result = validate_svg(svg('<h:img xmlns:h="http://www.w3.org/1999/xhtml" src="a.png" srcset="a.png 1x, b.png 2x"/>'))
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
+
     def test_local_image_set_allowed(self):
         result = validate_svg(svg('<style>rect { background: image-set("a.png" 1x, url(b.png) 2x) }</style><rect/>'))
         self.assertTrue(result.allowed, [item.code for item in result.findings])

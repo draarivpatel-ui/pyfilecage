@@ -23,6 +23,10 @@ SVG_SCRIPT_CASES = [
     ("mixed-case script", "<sCrIpT>alert(1)</sCrIpT>"),
     ("namespaced script", '<x:script xmlns:x="http://www.w3.org/1999/xhtml">alert(1)</x:script>'),
     ("whitespace after bracket", "< script>alert(1)</script>"),
+    ("xhtml iframe", '<iframe xmlns="http://www.w3.org/1999/xhtml" src="javascript:alert(1)"/>'),
+    ("prefixed xhtml iframe", '<h:iframe xmlns:h="http://www.w3.org/1999/xhtml" src="https://example.invalid/"/>'),
+    ("xhtml embed", '<h:embed xmlns:h="http://www.w3.org/1999/xhtml" src="https://example.invalid/a"/>'),
+    ("xhtml object", '<h:object xmlns:h="http://www.w3.org/1999/xhtml" data="https://example.invalid/a"/>'),
 ]
 
 

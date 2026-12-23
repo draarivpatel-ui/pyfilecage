@@ -460,6 +460,8 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
                 add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains a script element", {"pattern": "script-element"})
             if element_name == "foreignobject":
                 add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains foreignObject HTML embedding", {"pattern": "foreignObject"})
+            if element_name in ("iframe", "embed", "object"):
+                add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains an embedded HTML frame or object", {"pattern": "html-embed"})
 
         attributes = parse_xml_attributes(tag.raw)
         for attribute in attributes:

@@ -23,6 +23,10 @@ SVG_SCRIPT_CASES = [
     ("mixed-case script", "<sCrIpT>alert(1)</sCrIpT>"),
     ("namespaced script", '<x:script xmlns:x="http://www.w3.org/1999/xhtml">alert(1)</x:script>'),
     ("whitespace after bracket", "< script>alert(1)</script>"),
+    ("xhtml iframe", '<iframe xmlns="http://www.w3.org/1999/xhtml" src="javascript:alert(1)"/>'),
+    ("prefixed xhtml iframe", '<h:iframe xmlns:h="http://www.w3.org/1999/xhtml" src="https://example.invalid/"/>'),
+    ("xhtml embed", '<h:embed xmlns:h="http://www.w3.org/1999/xhtml" src="https://example.invalid/a"/>'),
+    ("xhtml object", '<h:object xmlns:h="http://www.w3.org/1999/xhtml" data="https://example.invalid/a"/>'),
 ]
 
 
@@ -132,6 +136,8 @@ SVG_CSS_CASES = [
     ("CSS-escaped external url", "rect { fill: u\\72 l(https://example.invalid/a.png) }"),
     ("javascript CSS url", "rect { fill: url(javascript:alert(1)) }"),
     ("data CSS url", "rect { fill: url(data:image/png;base64,x) }"),
+    ("image-set string", 'rect { background: image-set("https://example.invalid/a.png" 1x) }'),
+    ("prefixed image-set string", "rect { background: -webkit-image-set('//example.invalid/a.png' 1x, url(b.png) 2x) }"),
 ]
 
 
@@ -150,6 +156,24 @@ class SvgTargetedTest(unittest.TestCase):
     def test_foreignobject_rejected(self):
         result = validate_svg(svg('<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject>'))
         self.assertTrue(any(getattr(item, "pattern", None) == "foreignObject" for item in result.findings))
+
+    def test_remote_xhtml_resources_rejected(self):
+        for body in (
+            '<h:img xmlns:h="http://www.w3.org/1999/xhtml" src="https://example.invalid/a.png"/>',
+            '<h:img xmlns:h="http://www.w3.org/1999/xhtml" srcset="a.png 1x, //example.invalid/b.png 2x"/>',
+            '<h:video xmlns:h="http://www.w3.org/1999/xhtml" poster="http://example.invalid/a.png"/>',
+            '<h:link xmlns:h="http://www.w3.org/1999/xhtml" rel="stylesheet" href="https://example.invalid/a.css"/>',
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(has_finding(validate_svg(svg(body)), "FILECAGE_SVG_ACTIVE_CONTENT"))
+
+    def test_local_xhtml_image_allowed(self):
+        result = validate_svg(svg('<h:img xmlns:h="http://www.w3.org/1999/xhtml" src="a.png" srcset="a.png 1x, b.png 2x"/>'))
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
+
+    def test_local_image_set_allowed(self):
+        result = validate_svg(svg('<style>rect { background: image-set("a.png" 1x, url(b.png) 2x) }</style><rect/>'))
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
 
     def test_mixed_case_foreignobject_rejected(self):
         self.assertTrue(has_finding(validate_svg(svg("<foreignobject><div>x</div></foreignobject>")), "FILECAGE_SVG_ACTIVE_CONTENT"))

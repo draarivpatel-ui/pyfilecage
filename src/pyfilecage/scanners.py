@@ -412,6 +412,9 @@ def decode_css_escapes(text: str) -> str:
 
 
 _CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*))\)", re.IGNORECASE)
+_CSS_IMAGE_SET_RE = re.compile(r"image-set\((?:[^()\"']|\"[^\"]*\"|'[^']*'|\([^()]*\))*\)?", re.IGNORECASE)
+_CSS_STRING_RE = re.compile(r"\"([^\"]*)\"|'([^']*)'")
+_CSS_ACTIVE_URL_PREFIXES = ("http:", "https:", "//", "javascript:", "data:")
 
 
 def scan_svg_css(text: str, add_once) -> None:
@@ -421,8 +424,14 @@ def scan_svg_css(text: str, add_once) -> None:
     for match in _CSS_URL_RE.finditer(decoded):
         raw = match.group(1) if match.group(1) is not None else (match.group(2) if match.group(2) is not None else (match.group(3) or ""))
         value = compact_scheme_value(raw)
-        if value.startswith(("http:", "https:", "//", "javascript:", "data:")):
+        if value.startswith(_CSS_ACTIVE_URL_PREFIXES):
             add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS references a remote or active resource", {"pattern": "css-external-url"})
+    # image-set() also loads plain quoted strings as image URLs.
+    for match in _CSS_IMAGE_SET_RE.finditer(decoded):
+        for string in _CSS_STRING_RE.finditer(match.group(0)):
+            value = compact_scheme_value(string.group(1) if string.group(1) is not None else string.group(2))
+            if value.startswith(_CSS_ACTIVE_URL_PREFIXES):
+                add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS references a remote or active resource", {"pattern": "css-external-url"})
 
 
 def scan_svg_active_content(data: bytes) -> List[Finding]:
@@ -449,7 +458,8 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
     if re.search(r"<!entity\b", text, re.IGNORECASE):
         add_once(ERROR["SVG_XXE"], "SVG contains an entity declaration", {"pattern": "entity"})
 
-    remote_reference_elements = {"use", "image", "feimage"}
+    remote_reference_elements = {"use", "image", "feimage", "link"}
+    remote_reference_attributes = {"src", "srcset", "data", "poster"}
     animation_elements = {"set", "animate", "animatetransform", "animatemotion"}
     for tag in scan_xml_tags(text):
         element_name = local_xml_name(tag.name)
@@ -460,6 +470,8 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
                 add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains a script element", {"pattern": "script-element"})
             if element_name == "foreignobject":
                 add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains foreignObject HTML embedding", {"pattern": "foreignObject"})
+            if element_name in ("iframe", "embed", "object"):
+                add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains an embedded HTML frame or object", {"pattern": "html-embed"})
 
         attributes = parse_xml_attributes(tag.raw)
         for attribute in attributes:
@@ -471,6 +483,11 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains an active href scheme", {"pattern": value.split(":", 1)[0] + "-href"})
                 if not tag.processing and element_name in remote_reference_elements and value.startswith(("http:", "https:", "//")):
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG element references a remote resource", {"pattern": "remote-" + element_name})
+            if not tag.processing and attribute["localName"] in remote_reference_attributes:
+                # XHTML elements can appear directly inside SVG; srcset holds a list of URLs.
+                values = attribute["value"].split(",") if attribute["localName"] == "srcset" else [attribute["value"]]
+                if any(compact_scheme_value(value).startswith(("http:", "https:", "//")) for value in values):
+                    add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG element references a remote resource", {"pattern": "remote-" + attribute["localName"]})
 
         if not tag.processing and element_name in animation_elements:
             attribute_name = next((attribute for attribute in attributes if attribute["name"] == "attributename"), None)

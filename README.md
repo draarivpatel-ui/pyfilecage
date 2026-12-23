@@ -9,7 +9,7 @@ rejects executable and active content, detects common polyglots, and produces a
 safe storage filename.
 
 The package has no runtime dependencies and does not use `libmagic`, Pillow,
-a subprocess, or a native image decoder. The source checkout contains 835 deterministic
+a subprocess, or a native image decoder. The source checkout contains 850 deterministic
 stdlib `unittest` tests.
 
 ## Publication status
@@ -55,10 +55,10 @@ file is harmless in every possible viewer.
 | Path traversal through slash, backslash, dot, or empty filenames | CWE-22 | Path separators are never preserved. Dot aliases, dotfiles, empty names, controls, NUL, trailing dots, and trailing spaces are rejected by default. |
 | Windows device names such as `CON`, `NUL`, `COM1`, `LPT1`, and superscript variants | CWE-22 | Reserved names are detected case-insensitively after Unicode compatibility normalization and neutralized. |
 | Windows drive syntax and NTFS alternate data stream syntax | CWE-22 | Colons are never preserved and are replaced before a storage name is returned. |
-| Double-extension attacks such as `invoice.pdf.exe` or `avatar.png.php` | CWE-434 | Active final extensions after a plausible document or image extension are flagged and normalized, including forms hidden by trailing punctuation. |
+| Double-extension attacks such as `invoice.pdf.exe` or `avatar.png.php` | CWE-434 | Active final extensions after another short alphanumeric extension-like segment are flagged and normalized, including forms hidden by trailing punctuation. Names such as `logo.dark.svg` are flagged too; use `filename_action="sanitize"` to store them under the normalized name. |
 | GIFAR, JPEG plus ZIP, image plus PDF, and similar image archive polyglots | CWE-434 | Raster images are scanned for ZIP local-header and end-of-central-directory signatures and for an embedded PDF header. PNG trailing bytes after IEND reject the file. |
 | Active payloads hidden in compressed PNG text chunks | CWE-434 | PNG `zTXt` and compressed `iTXt` chunks are inflated with a strict 1 MiB output cap per chunk and scanned for markup and server-side code. Reaching that cap fails closed instead of trusting a partial scan. |
-| SVG script execution, event handlers, active hrefs, animated href assignment, `foreignObject`, remote resource references, stylesheet processing instructions, and CSS network access | CWE-79 | SVG is blocked by default. Explicit opt-in still requires the XML-aware active-content scan to pass. |
+| SVG script execution, event handlers, active hrefs, animated href assignment, `foreignObject`, embedded HTML frames and objects, remote resource references, stylesheet processing instructions, and CSS network access | CWE-79 | SVG is blocked by default. Explicit opt-in still requires the XML-aware active-content scan to pass. |
 | SVG XML external entities and entity declarations | CWE-611 | DOCTYPE and ENTITY declarations reject the upload. |
 | PDF JavaScript, launch actions, automatic actions, singular or plural embedded-file names, and URI actions | CWE-434 | PDF headers are accepted at the specification-permitted offset within the first 1024 bytes. PDF names are decoded, including hex-escaped names such as `/J#61vaScript`. Bounded Flate stream scanning does not trust fixed-size dictionary windows and cannot be skipped by decoy uses of the word `stream`. |
 | PNG, JPEG, GIF, WebP, and BMP pixel floods and decompression bombs | CWE-400 | Width, height, and total pixels are read from binary headers and capped before any image decoder is invoked. Defaults are 10000 x 10000 and 25,000,000 pixels. |

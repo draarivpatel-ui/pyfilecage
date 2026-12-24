@@ -767,6 +767,29 @@ def skip_jpeg_entropy(data: bytes, position: int):
     return None
 
 
+def looks_like_secondary_jpeg_trailer(data: bytes) -> bool:
+    """Whether JPEG trailing bytes start a known secondary media container."""
+    if len(data) >= 3 and data.find(b"\xff\xd8\xff", 0, min(64, len(data))) != -1:
+        return True
+    if len(data) >= 8 and data.endswith(b"SEFT") and data.find(b"MotionPhoto_Data", 0, min(128, len(data))) != -1:
+        return True
+    search_end = min(len(data) - 8, 64)
+    for position in range(search_end + 1):
+        if ascii_at(data, position + 4, 4) != "ftyp":
+            continue
+        box_size = u32be(data, position)
+        if 8 <= box_size <= len(data) - position:
+            return True
+    return False
+
+
+def make_jpeg_trailing_region(data: bytes, position: int) -> dict:
+    region = make_scan_region(data[position:], position, "trailing", True)
+    if looks_like_secondary_jpeg_trailer(region["data"]):
+        region["container_trailing"] = True
+    return region
+
+
 def inspect_jpeg_scan_regions(data: bytes) -> List[dict]:
     """Walk JPEG marker segments and return metadata and trailing regions.
 
@@ -791,7 +814,7 @@ def inspect_jpeg_scan_regions(data: bytes) -> List[dict]:
         if marker == 0x00:
             return fallback
         if marker == 0xD9:
-            regions.append(make_scan_region(data[position:], position, "trailing", True))
+            regions.append(make_jpeg_trailing_region(data, position))
             return regions
         if marker == 0x01 or 0xD0 <= marker <= 0xD7:
             continue
@@ -813,7 +836,7 @@ def inspect_jpeg_scan_regions(data: bytes) -> List[dict]:
             return fallback
         marker_position, after_marker, end_marker = scan_end
         if end_marker == 0xD9:
-            regions.append(make_scan_region(data[after_marker:], after_marker, "trailing", True))
+            regions.append(make_jpeg_trailing_region(data, after_marker))
             return regions
         position = marker_position
     return fallback
@@ -1197,6 +1220,8 @@ def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
 def scan_regions_for_patterns(regions: Sequence, patterns: Sequence) -> List[dict]:
     hits = []
     for region in regions:
+        if region.get("container_trailing"):
+            continue
         for pattern, position in scan_raw_patterns(region["data"], patterns, "binary"):
             hits.append({"pattern": pattern, "position": position + region["position"], "source": region["kind"]})
     hits.sort(key=lambda item: item["position"])
@@ -1206,6 +1231,8 @@ def scan_regions_for_patterns(regions: Sequence, patterns: Sequence) -> List[dic
 def scan_image_document_patterns(regions: Sequence) -> List[dict]:
     hits = []
     for region in regions:
+        if region.get("container_trailing"):
+            continue
         patterns = [
             pattern for pattern in IMAGE_DOCUMENT_POLYGLOT_PATTERNS
             if pattern.id != "xml-declaration" or region["kind"] != "metadata"

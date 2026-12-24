@@ -45,7 +45,7 @@ file is harmless in every possible viewer.
 | Windows device names such as `CON`, `NUL`, `COM1`, `LPT1`, and superscript variants | CWE-22 | Reserved names are detected case-insensitively after Unicode compatibility normalization and neutralized. |
 | Windows drive syntax and NTFS alternate data stream syntax | CWE-22 | Colons are never preserved and are replaced before a storage name is returned. |
 | Double-extension attacks such as `invoice.pdf.exe` or `avatar.png.php` | CWE-434 | Active final extensions after another short alphanumeric extension-like segment are flagged and normalized, including forms hidden by trailing punctuation. Names such as `logo.dark.svg` are flagged too; use `filename_action="sanitize"` to store them under the normalized name. |
-| GIFAR, JPEG plus ZIP, image plus PDF, and similar image archive polyglots | CWE-434 | Raster images are scanned for ZIP local-header and end-of-central-directory signatures and for an embedded PDF header. PNG trailing bytes after IEND reject the file. |
+| GIFAR, JPEG plus ZIP, image plus PDF, and similar image archive polyglots | CWE-434 | Raster images are scanned over the whole file for validated ZIP end-of-central-directory and local-header signatures and for an embedded PDF header in the first 1,024 bytes. PNG trailing bytes after IEND reject the file. |
 | Active payloads hidden in compressed PNG text chunks | CWE-434 | PNG `zTXt` and compressed `iTXt` chunks are inflated with a strict 1 MiB output cap per chunk and scanned for markup and server-side code. Reaching that cap fails closed instead of trusting a partial scan. |
 | SVG script execution, event handlers, active hrefs, animated href assignment, `foreignObject`, embedded HTML frames and objects, remote resource references, stylesheet processing instructions, and CSS network access | CWE-79 | SVG is blocked by default. Explicit opt-in still requires the XML-aware active-content scan to pass. |
 | SVG XML external entities and entity declarations | CWE-611 | DOCTYPE and ENTITY declarations reject the upload. |
@@ -87,8 +87,8 @@ them inside compressed picture data. An embedded ZIP archive is detected through
 a validated end of central directory record in the last 65,557 bytes, the window
 ZIP readers search, with disk, count, offset, and size fields that agree and a
 central directory where they say, including archives with bytes in front and
-ZIP64 chains; in metadata and trailing regions a validated local file header
-counts as well. `<script`, `<iframe`, `<object`, `<embed`, and `<!doctype html` with their tag
+ZIP64 chains; and a validated local file header counts anywhere in the
+file. `<script`, `<iframe`, `<object`, `<embed`, and `<!doctype html` with their tag
 context (a delimiter and a mostly textual tag ending), `<?php` followed by white
 space, and `%PDF-` inside the first 1,024 bytes count anywhere in the file, as
 they did in 1.1.1.

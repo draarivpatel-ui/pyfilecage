@@ -45,7 +45,7 @@ file is harmless in every possible viewer.
 | Windows device names such as `CON`, `NUL`, `COM1`, `LPT1`, and superscript variants | CWE-22 | Reserved names are detected case-insensitively after Unicode compatibility normalization and neutralized. |
 | Windows drive syntax and NTFS alternate data stream syntax | CWE-22 | Colons are never preserved and are replaced before a storage name is returned. |
 | Double-extension attacks such as `invoice.pdf.exe` or `avatar.png.php` | CWE-434 | Active final extensions after another short alphanumeric extension-like segment are flagged and normalized, including forms hidden by trailing punctuation. Names such as `logo.dark.svg` are flagged too; use `filename_action="sanitize"` to store them under the normalized name. |
-| GIFAR, JPEG plus ZIP, image plus PDF, and similar image archive polyglots | CWE-434 | Raster images are scanned for ZIP local-header and end-of-central-directory signatures and for an embedded PDF header. PNG trailing bytes after IEND reject the file. |
+| GIFAR, JPEG plus ZIP, image plus PDF, and similar image archive polyglots | CWE-434 | Raster images are scanned over the whole file for validated ZIP end-of-central-directory and local-header signatures and for an embedded PDF header in the first 1,024 bytes. PNG trailing bytes after IEND reject the file. |
 | Active payloads hidden in compressed PNG text chunks | CWE-434 | PNG `zTXt` and compressed `iTXt` chunks are inflated with a strict 1 MiB output cap per chunk and scanned for markup and server-side code. Reaching that cap fails closed instead of trusting a partial scan. |
 | SVG script execution, event handlers, active hrefs, animated href assignment, `foreignObject`, embedded HTML frames and objects, remote resource references, stylesheet processing instructions, and CSS network access | CWE-79 | SVG is blocked by default. Explicit opt-in still requires the XML-aware active-content scan to pass. |
 | SVG XML external entities and entity declarations | CWE-611 | DOCTYPE and ENTITY declarations reject the upload. |
@@ -80,11 +80,33 @@ names and bounded Flate object streams. SVG scanning detects the dangerous
 constructs listed in this README. It is not a sanitizer that makes active SVG
 safe to serve inline.
 
-The two or three bytes of `<%`, `<?=`, `/JS` and `/AA` also turn up by chance in
-compressed pictures. In binary formats they count only when readable text, a
-comment or a matching value follows, so code that is deliberately mixed with
-binary bytes can be missed there. Longer markers such as `<?php` and `<script`
-are always reported.
+Raster images are scanned over the whole file. Embedded executable and
+container signatures (ELF, PE, Mach-O, Java class, WASM, OLE compound document,
+SQLite) are validated against enough header fields that chance cannot produce
+them inside compressed picture data. An embedded ZIP archive is detected through
+a validated end of central directory record in the last 65,557 bytes, the window
+ZIP readers search, with disk, count, offset, and size fields that agree and a
+central directory where they say, including archives with bytes in front and
+ZIP64 chains; and a validated local file header counts anywhere in the
+file. `<script`, `<iframe`, `<object`, `<embed`, and `<!doctype html` with their tag
+context (a delimiter and a mostly textual tag ending), `<?php` followed by white
+space, and `%PDF-` inside the first 1,024 bytes count anywhere in the file, as
+they did in 1.1.1.
+
+The two or three bytes of `<%`, `<?=`, `<svg`, `/JS` and `/AA` also turn up by
+chance in compressed pictures. They count only when enough readable text or
+white space follows, computed so that chance stays under one in a million per
+3 MB file. The scan reads those bytes the way the language reads code: string
+literals and comments count as neutral, so padding an attack with binary bytes
+inside a comment does not hide it, and for `<%` and `<?=` the closing tag must
+appear at a code position, outside any string or comment, or the file must
+end, which PHP accepts instead. In random compressed data a closing tag almost
+always lands inside what reads as a literal, where it does not count. Fragments
+too short to carry an executable payload can pass. `/JS` and `/AA` count in PDF
+name context only. An XML declaration `<?xml` never counts inside a picture,
+because cameras write XML trailers. A file that only starts like a picture but
+whose structure cannot be walked is scanned over the whole file like an unknown
+binary.
 
 ## Quick start
 
@@ -236,7 +258,7 @@ allowlist when either the verified MIME type or a compatible extension matches.
 | `allow_archives` | `False` | Permit ZIP, JAR, TAR, GZIP, or ZSTD archive containers. |
 | `allow_pdf_uri` | `False` | Do not treat a PDF `/URI` name as a finding. Other PDF actions remain blocked. |
 | `scan_active_content` | `True` | Scan for active markup, server-side tags, PDF actions, and SVG active content. |
-| `scan_polyglots` | `True` | Scan raster images for ZIP signatures and trailing PNG data. |
+| `scan_polyglots` | `True` | Scan raster images for ZIP, document, executable, and container signatures and trailing PNG data. |
 | `enforce_image_dimensions` | `True` | Require parseable PNG, JPEG, GIF, WebP, or BMP dimensions and enforce caps. |
 | `canonicalize_extension` | `True` | Make the returned storage filename end in the canonical verified extension. |
 | `filename_action` | `reject` | `reject` treats hostile filename properties as errors. `sanitize` downgrades neutralized filename findings to warnings. |

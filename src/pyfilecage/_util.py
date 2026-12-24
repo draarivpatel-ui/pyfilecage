@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .errors import invalid_input
 
@@ -104,10 +104,11 @@ def define_pattern(pattern_id: str, text: str) -> AsciiPattern:
     return AsciiPattern(pattern_id, text)
 
 
-def scan_ascii_patterns(data: bytes, patterns: Sequence[AsciiPattern], start: int = 0):
+def scan_ascii_patterns(data: bytes, patterns: Sequence[AsciiPattern], start: int = 0, folded_data: Optional[bytes] = None):
     if not patterns or start >= len(data):
         return []
-    folded_data = data.lower()
+    if folded_data is None:
+        folded_data = data.lower()
     found = []
     for pattern_index, pattern in enumerate(patterns):
         try:

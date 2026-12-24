@@ -65,13 +65,32 @@ def jpeg(width=1, height=1, *, marker=0xC0, components=1, length_override=None, 
     out += bytes((0xFF, marker)) + u16be_bytes(segment_length)
     if not no_dimension_payload:
         out += bytes((8,)) + u16be_bytes(height) + u16be_bytes(width) + bytes((components,))
-        for _index in range(components * 3):
+        for _index in range(components):
             out += bytes((1, 0x11, 0))
     if trailing_fill:
         out += b"\x00" * trailing_fill
     if eoi:
         out += bytes((0xFF, 0xD9))
     return bytes(out)
+
+
+def jpeg_segment(marker, payload):
+    return bytes((0xFF, marker)) + u16be_bytes(len(payload) + 2) + payload
+
+
+def jpeg_with_scan(width=4, height=4, *, metadata=(), entropy=None, trailing=b""):
+    if entropy is None:
+        entropy = b"\x11\x22\x33\xff\x00\x44\xff\xd0\x55\xff\xff"
+    out = bytearray((0xFF, 0xD8))
+    for marker, payload in metadata:
+        out += jpeg_segment(marker, payload)
+    frame_payload = bytes((8,)) + u16be_bytes(height) + u16be_bytes(width) + b"\x01\x01\x11\x00"
+    out += jpeg_segment(0xC0, frame_payload)
+    scan_header_payload = b"\x01\x01\x00\x00\x3f\x00"
+    out += jpeg_segment(0xDA, scan_header_payload)
+    out += entropy
+    out += bytes((0xFF, 0xD9))
+    return bytes(out) + trailing
 
 
 def gif(width=1, height=1, *, version="GIF89a", trailer=True, trailing=b""):

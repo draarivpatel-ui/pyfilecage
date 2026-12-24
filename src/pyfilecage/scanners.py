@@ -10,8 +10,9 @@ from ._util import (
     bytes_equal_at,
     define_pattern,
     index_of_ascii_fold,
-    index_of_bytes,
     scan_ascii_patterns,
+    u16be,
+    u16le,
     u32be,
     u32le,
 )
@@ -68,22 +69,6 @@ IMAGE_DOCUMENT_POLYGLOT_PATTERNS = (
     define_pattern("xml-declaration", "<?xml"),
     define_pattern("svg-root", "<svg"),
 )
-
-EMBEDDED_BINARY_SIGNATURES = (
-    ("elf-executable", b"\x7fELF"),
-    ("wasm-executable", b"\x00asm\x01\x00\x00\x00"),
-    ("macho-executable", b"\xfe\xed\xfa\xce"),
-    ("macho-executable", b"\xce\xfa\xed\xfe"),
-    ("macho-executable", b"\xfe\xed\xfa\xcf"),
-    ("macho-executable", b"\xcf\xfa\xed\xfe"),
-    ("macho-executable", b"\xca\xfe\xba\xbf"),
-    ("macho-executable", b"\xbf\xba\xfe\xca"),
-    ("java-class-executable", b"\xca\xfe\xba\xbe"),
-    ("zstd-archive", b"\x28\xb5\x2f\xfd"),
-    ("ole-container", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
-    ("sqlite-container", b"SQLite format 3\x00"),
-)
-
 
 _TEXT_BYTES = frozenset((9, 10, 13)) | frozenset(range(32, 127))
 
@@ -674,7 +659,7 @@ def inspect_png_metadata(data: bytes) -> dict:
     malformed or incomplete framing marks the scan as limited so the caller
     fails closed instead of skipping the hidden bytes.
     """
-    metadata = {"text_chunks": [], "binary_slices": [], "limited": False}
+    metadata = {"binary_slices": [], "limited": False}
     if not bytes_equal_at(data, 0, b"\x89PNG\r\n\x1a\n"):
         return metadata
     position = 8
@@ -731,20 +716,25 @@ def inspect_png_metadata(data: bytes) -> dict:
                             metadata["limited"] = True
                         else:
                             output_bytes += len(inflated)
-                            metadata["text_chunks"].append({"data": inflated, "position": data_start})
-                            metadata["binary_slices"].append({"data": inflated, "position": compressed_start})
+                            metadata["binary_slices"].append({"data": inflated, "position": compressed_start, "kind": "metadata", "text_payload": True})
                     except (zlib.error, ValueError):
                         output_bytes += stream_cap
                         metadata["limited"] = True
             elif uncompressed_text_start != -1:
-                metadata["binary_slices"].append({"data": data[uncompressed_text_start:data_end], "position": uncompressed_text_start})
+                metadata["binary_slices"].append({"data": data[uncompressed_text_start:data_end], "position": uncompressed_text_start, "kind": "metadata", "text_payload": True})
             elif malformed_text_chunk:
                 metadata["limited"] = True
-        elif chunk_type != "IDAT" and chunk_type and chunk_type[0].islower():
-            metadata["binary_slices"].append({"data": data[data_start:data_end], "position": data_start})
+        elif chunk_type == "tEXt":
+            keyword_end = zero_byte_index(data, data_start, min(data_end, data_start + 80))
+            if keyword_end > data_start and keyword_end + 1 <= data_end:
+                metadata["binary_slices"].append({"data": data[keyword_end + 1:data_end], "position": keyword_end + 1, "kind": "metadata", "text_payload": True})
+            else:
+                metadata["limited"] = True
+        elif chunk_type not in ("IDAT", "fdAT") and chunk_type and chunk_type[0].islower():
+            metadata["binary_slices"].append({"data": data[data_start:data_end], "position": data_start, "kind": "metadata", "text_payload": False})
         if chunk_type == "IEND":
             saw_iend = True
-            metadata["binary_slices"].append({"data": data[end:], "position": end})
+            metadata["binary_slices"].append({"data": data[end:], "position": end, "kind": "trailing", "text_payload": True})
             break
         position = end
     if not saw_iend:
@@ -752,62 +742,289 @@ def inspect_png_metadata(data: bytes) -> dict:
     return metadata
 
 
-def scan_png_compressed_text(metadata: dict, patterns: Sequence) -> Tuple[List[dict], bool]:
-    hits = []
-    for chunk in metadata["text_chunks"]:
-        for pattern, _position in scan_ascii_patterns(chunk["data"], patterns, 0):
-            hits.append({"pattern": pattern, "position": chunk["position"]})
-    return hits, bool(metadata["limited"])
+def make_scan_region(data: bytes, position: int, kind: str, text_payload: bool = False) -> dict:
+    return {"data": data, "position": position, "kind": kind, "text_payload": text_payload}
 
 
-def inflated_png_image_data(data: bytes) -> Optional[dict]:
-    """Inflate the concatenated IDAT stream of a PNG, fully bounded."""
-    if not bytes_equal_at(data, 0, b"\x89PNG\r\n\x1a\n"):
-        return None
-    parts = []
-    total_compressed = 0
-    first_data_start = -1
-    position = 8
-    while True:
-        if position + 12 > len(data):
+def skip_jpeg_entropy(data: bytes, position: int):
+    """Return the structural marker that ends one entropy-coded scan."""
+    while position < len(data):
+        if data[position] != 0xFF:
+            position += 1
+            continue
+        while position < len(data) and data[position] == 0xFF:
+            position += 1
+        if position >= len(data):
             return None
-        length = u32be(data, position)
-        chunk_type = ascii_at(data, position + 4, 4)
-        if length < 0 or length > 0x7FFFFFFF:
-            return None
-        data_start = position + 8
-        data_end = data_start + length
-        end = position + 12 + length
-        if end > len(data):
-            return None
-        if chunk_type == "IDAT" and length > 0:
-            if total_compressed + length > 4194304:
-                return None
-            if first_data_start == -1:
-                first_data_start = data_start
-            parts.append(data[data_start:data_end])
-            total_compressed += length
-        if chunk_type == "IEND":
-            break
-        position = end
-    if not parts:
-        return None
-    try:
-        inflated, limited = _inflate_capped(b"".join(parts), 4194304)
-    except (zlib.error, ValueError):
-        return None
-    if limited:
-        return None
-    return {"data": inflated, "position": first_data_start}
+        marker = data[position]
+        if marker == 0x00:
+            position += 1
+            continue
+        if 0xD0 <= marker <= 0xD7:
+            position += 1
+            continue
+        return position - 1, position + 1, marker
+    return None
 
 
-def scan_embedded_binary_signatures(data: bytes, start: int = 0) -> List[dict]:
-    """Find executable and container signatures hidden inside a byte region.
+def inspect_jpeg_scan_regions(data: bytes) -> List[dict]:
+    """Walk JPEG marker segments and return metadata and trailing regions.
 
-    The MZ scan only reports a PE executable when the real PE header pointer
-    and signature are present, so a chance MZ pair in compressed data is not
-    an executable finding.
+    APPn and COM payloads are metadata. Entropy-coded scan bytes are never part
+    of a region. If the structure cannot be walked, the whole file is returned
+    as one fallback region, matching the legacy whole-file scan.
     """
+    fallback = [make_scan_region(data, 0, "fallback")]
+    if not bytes_equal_at(data, 0, b"\xff\xd8"):
+        return fallback
+    regions = []
+    position = 2
+    while position < len(data):
+        if data[position] != 0xFF:
+            return fallback
+        while position < len(data) and data[position] == 0xFF:
+            position += 1
+        if position >= len(data):
+            return fallback
+        marker = data[position]
+        position += 1
+        if marker == 0x00:
+            return fallback
+        if marker == 0xD9:
+            regions.append(make_scan_region(data[position:], position, "trailing", True))
+            return regions
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if position + 2 > len(data):
+            return fallback
+        segment_length = u16be(data, position)
+        if segment_length < 2 or position + segment_length > len(data):
+            return fallback
+        payload_start = position + 2
+        payload_end = position + segment_length
+        if 0xE0 <= marker <= 0xEF or marker == 0xFE:
+            payload = data[payload_start:payload_end]
+            regions.append(make_scan_region(payload, payload_start, "metadata", marker == 0xFE))
+        position = payload_end
+        if marker != 0xDA:
+            continue
+        scan_end = skip_jpeg_entropy(data, position)
+        if scan_end is None:
+            return fallback
+        marker_position, after_marker, end_marker = scan_end
+        if end_marker == 0xD9:
+            regions.append(make_scan_region(data[after_marker:], after_marker, "trailing", True))
+            return regions
+        position = marker_position
+    return fallback
+
+
+def skip_gif_subblocks(data: bytes, position: int) -> int:
+    while position < len(data):
+        size = data[position]
+        position += 1
+        if size == 0:
+            return position
+        if position + size > len(data):
+            return -1
+        position += size
+    return -1
+
+
+def inspect_gif_scan_regions(data: bytes) -> List[dict]:
+    fallback = [make_scan_region(data, 0, "fallback")]
+    if len(data) < 13 or ascii_at(data, 0, 6) not in ("GIF87a", "GIF89a"):
+        return fallback
+    position = 13
+    if data[10] & 0x80:
+        position += 3 << ((data[10] & 7) + 1)
+    if position > len(data):
+        return fallback
+    while position < len(data):
+        block = data[position]
+        position += 1
+        if block == 0x3B:
+            return [make_scan_region(data[position:], position, "trailing", True)]
+        if block == 0x21:
+            if position >= len(data):
+                return fallback
+            position += 1
+            position = skip_gif_subblocks(data, position)
+            if position == -1:
+                return fallback
+            continue
+        if block == 0x2C:
+            if position + 9 > len(data):
+                return fallback
+            flags = data[position + 8]
+            position += 9
+            if flags & 0x80:
+                position += 3 << ((flags & 7) + 1)
+            if position >= len(data):
+                return fallback
+            position += 1
+            position = skip_gif_subblocks(data, position)
+            if position == -1:
+                return fallback
+            continue
+        return fallback
+    return fallback
+
+
+def inspect_webp_scan_regions(data: bytes) -> List[dict]:
+    fallback = [make_scan_region(data, 0, "fallback")]
+    if len(data) < 12 or ascii_at(data, 0, 4) != "RIFF" or ascii_at(data, 8, 4) != "WEBP":
+        return fallback
+    declared_end = 8 + u32le(data, 4)
+    if declared_end < 12 or declared_end > len(data):
+        return fallback
+    regions = []
+    position = 12
+    while position + 8 <= declared_end:
+        chunk_type = ascii_at(data, position, 4)
+        size = u32le(data, position + 4)
+        data_start = position + 8
+        data_end = data_start + size
+        padded_end = data_end + (size & 1)
+        if size < 0 or data_end > declared_end or padded_end > len(data):
+            return fallback
+        if chunk_type in ("EXIF", "XMP ", "ICCP"):
+            regions.append(make_scan_region(data[data_start:data_end], data_start, "metadata"))
+        position = padded_end
+    regions.append(make_scan_region(data[declared_end:], declared_end, "trailing", True))
+    return regions
+
+
+def inspect_bmp_scan_regions(data: bytes) -> List[dict]:
+    fallback = [make_scan_region(data, 0, "fallback")]
+    if len(data) < 14:
+        return fallback
+    declared_end = u32le(data, 2)
+    if declared_end < 14 or declared_end > len(data):
+        return fallback
+    return [make_scan_region(data[declared_end:], declared_end, "trailing", True)]
+
+
+def image_scan_regions(data: bytes, format_name: str, png_metadata: Optional[dict]) -> List[dict]:
+    """Return image regions that are metadata or trailing data, never pixels."""
+    if format_name == "png":
+        return list((png_metadata or {"binary_slices": []})["binary_slices"])
+    if format_name == "jpeg":
+        return inspect_jpeg_scan_regions(data)
+    if format_name == "gif":
+        return inspect_gif_scan_regions(data)
+    if format_name == "webp":
+        return inspect_webp_scan_regions(data)
+    if format_name == "bmp":
+        return inspect_bmp_scan_regions(data)
+    return []
+
+
+_FIXED_EMBEDDED_BINARY_SIGNATURES = (
+    ("wasm-executable", b"\x00asm\x01\x00\x00\x00"),
+    ("ole-container", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+    ("sqlite-container", b"SQLite format 3\x00"),
+)
+
+_MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce": "big",
+    b"\xfe\xed\xfa\xcf": "big",
+    b"\xce\xfa\xed\xfe": "little",
+    b"\xcf\xfa\xed\xfe": "little",
+}
+
+# The common CPU types in mach-o loader.h. The architecture independent bits
+# are part of the values for 64-bit x86, ARM, and PowerPC.
+_MACHO_CPU_TYPES = frozenset((1, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 18, 23, 24, 0x01000007, 0x0100000C, 0x01000012))
+
+
+def find_validated_signature(data: bytes, needle: bytes, start: int, end: int, validator) -> int:
+    position = data.find(needle, start, end)
+    while position != -1:
+        if validator(data, position, end):
+            return position
+        position = data.find(needle, position + 1, end)
+    return -1
+
+
+def valid_elf_at(data: bytes, position: int, end: int) -> bool:
+    return (
+        position + 7 <= end
+        and data[position + 4] in (1, 2)
+        and data[position + 5] in (1, 2)
+        and data[position + 6] == 1
+    )
+
+
+def valid_java_class_at(data: bytes, position: int, end: int) -> bool:
+    if position + 8 > end:
+        return False
+    minor = u16be(data, position + 4)
+    major = u16be(data, position + 6)
+    return minor in (0, 65535) and 45 <= major <= 100
+
+
+def valid_macho_at(data: bytes, position: int, end: int) -> bool:
+    if position + 12 > end:
+        return False
+    endian = _MACHO_MAGICS.get(data[position:position + 4])
+    if endian is None:
+        return False
+    if endian == "big":
+        cpu_type = u32be(data, position + 4)
+        file_type = u32be(data, position + 8)
+    else:
+        cpu_type = u32le(data, position + 4)
+        file_type = u32le(data, position + 8)
+    return cpu_type in _MACHO_CPU_TYPES and 1 <= file_type <= 11
+
+
+def valid_pe_at(data: bytes, position: int, end: int) -> bool:
+    if position + 0x40 > end:
+        return False
+    pe_offset = u32le(data, position + 0x3C)
+    return (
+        0x40 <= pe_offset < 4096
+        and position + pe_offset + 24 <= end
+        and bytes_equal_at(data, position + pe_offset, b"PE\x00\x00")
+    )
+
+
+def valid_zstd_frame_at(data: bytes, position: int, end: int) -> bool:
+    if position + 6 > end or not bytes_equal_at(data, position, b"\x28\xb5\x2f\xfd"):
+        return False
+    descriptor = data[position + 4]
+    if descriptor & 0x08:
+        return False
+    single_segment = bool(descriptor & 0x20)
+    frame_content_flag = descriptor >> 6
+    dictionary_flag = descriptor & 0x03
+    cursor = position + 5
+    if not single_segment:
+        cursor += 1
+        if cursor > end:
+            return False
+    dictionary_size = (0, 1, 2, 4)[dictionary_flag]
+    if cursor + dictionary_size > end:
+        return False
+    cursor += dictionary_size
+    if frame_content_flag == 0:
+        content_size = 1 if single_segment else 0
+    elif frame_content_flag == 1:
+        content_size = 2
+    elif frame_content_flag == 2:
+        content_size = 4
+    else:
+        content_size = 8
+    return cursor + content_size <= end
+
+
+def scan_embedded_binary_signatures(data: bytes, start: int = 0, end: Optional[int] = None, zstd_at_start: bool = False, zstd_anywhere: bool = False) -> List[dict]:
+    """Find validated executable and container signatures in one region."""
+    if end is None:
+        end = len(data)
+    end = min(end, len(data))
+    start = max(0, start)
     output = []
     seen = set()
 
@@ -816,76 +1033,85 @@ def scan_embedded_binary_signatures(data: bytes, start: int = 0) -> List[dict]:
             seen.add(signature_id)
             output.append({"id": signature_id, "position": position})
 
-    for signature_id, needle in EMBEDDED_BINARY_SIGNATURES:
-        position = index_of_bytes(data, needle, start)
+    for signature_id, needle in _FIXED_EMBEDDED_BINARY_SIGNATURES:
+        position = data.find(needle, start, end)
         if position != -1:
             add(signature_id, position)
+    position = find_validated_signature(data, b"\x7fELF", start, end, valid_elf_at)
+    if position != -1:
+        add("elf-executable", position)
+    position = find_validated_signature(data, b"\xca\xfe\xba\xbe", start, end, valid_java_class_at)
+    if position != -1:
+        add("java-class-executable", position)
+    for magic in _MACHO_MAGICS:
+        position = find_validated_signature(data, magic, start, end, valid_macho_at)
+        if position != -1:
+            add("macho-executable", position)
+            break
     search = start
-    while search < len(data):
-        position = index_of_bytes(data, b"MZ", search)
+    while search < end:
+        position = data.find(b"MZ", search, end)
         if position == -1:
             break
-        pe_offset = u32le(data, position + 0x3C) if position + 0x40 <= len(data) else -1
-        if 0 <= pe_offset < 4096 and bytes_equal_at(data, position + pe_offset, b"PE\x00\x00"):
+        if valid_pe_at(data, position, end):
             add("pe-executable", position)
             break
         search = position + 1
-    return output
-
-
-def scan_binary_slice(data: bytes, start: int, end: int, output: list, seen: set) -> None:
-    if end <= start:
-        return
-    for hit in scan_embedded_binary_signatures(data[start:end], 0):
-        if hit["id"] not in seen:
-            seen.add(hit["id"])
-            output.append({"id": hit["id"], "position": hit["position"] + start})
-
-
-def scan_png_binary_signatures(metadata: dict) -> List[dict]:
-    output = []
-    seen = set()
-    for slice_info in metadata["binary_slices"]:
-        if not slice_info["data"]:
-            continue
-        for hit in scan_embedded_binary_signatures(slice_info["data"], 0):
-            if hit["id"] not in seen:
-                seen.add(hit["id"])
-                output.append({"id": hit["id"], "position": hit["position"] + slice_info["position"]})
+    if zstd_at_start and valid_zstd_frame_at(data, start, end):
+        add("zstd-archive", start)
+    elif zstd_anywhere:
+        position = find_validated_signature(data, b"\x28\xb5\x2f\xfd", start, end, valid_zstd_frame_at)
+        if position != -1:
+            add("zstd-archive", position)
     return output
 
 
 def scan_image_binary_signatures(data: bytes, format_name: str, png_metadata: Optional[dict]) -> List[dict]:
-    """Scan the regions of an image that are not pixel data for embedded payloads."""
-    if format_name == "png":
-        return scan_png_binary_signatures(png_metadata or {"binary_slices": []})
+    """Scan image metadata and trailing regions for embedded payloads."""
     output = []
     seen = set()
-    trailing_start = -1
-    if format_name == "jpeg":
-        end_of_image = index_of_bytes(data, b"\xff\xd9", 2)
-        if end_of_image != -1:
-            trailing_start = end_of_image + 2
-    elif format_name == "webp" and len(data) >= 12 and ascii_at(data, 0, 4) == "RIFF" and ascii_at(data, 8, 4) == "WEBP":
-        declared_end = 8 + u32le(data, 4)
-        if 12 <= declared_end <= len(data):
-            trailing_start = declared_end
-    elif format_name == "bmp" and len(data) >= 14:
-        declared_end = u32le(data, 2)
-        if 14 <= declared_end <= len(data):
-            trailing_start = declared_end
-    if trailing_start != -1:
-        scan_binary_slice(data, trailing_start, len(data), output, seen)
+    for region in image_scan_regions(data, format_name, png_metadata):
+        region_data = region["data"]
+        zstd_at_start = region["kind"] == "trailing" or bool(region.get("text_payload"))
+        for hit in scan_embedded_binary_signatures(region_data, 0, len(region_data), zstd_at_start, region["kind"] == "fallback"):
+            if hit["id"] not in seen:
+                seen.add(hit["id"])
+                output.append({"id": hit["id"], "position": hit["position"] + region["position"]})
     return output
 
 
-def find_zip_signature(data: bytes, start: int) -> int:
-    signatures = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+def valid_zip_signature_at(data: bytes, position: int, end: int) -> bool:
+    if bytes_equal_at(data, position, b"PK\x03\x04"):
+        if position + 30 > end:
+            return False
+        version = u16le(data, position + 4)
+        method = u16le(data, position + 10)
+        name_length = u16le(data, position + 26)
+        return 10 <= version <= 63 and method <= 99 and name_length > 0 and position + 30 + name_length <= end
+    if bytes_equal_at(data, position, b"PK\x05\x06"):
+        if position + 22 > end:
+            return False
+        disk_number = u16le(data, position + 4)
+        central_disk = u16le(data, position + 6)
+        entries_on_disk = u16le(data, position + 8)
+        total_entries = u16le(data, position + 10)
+        comment_length = u16le(data, position + 20)
+        return disk_number == 0 and central_disk == 0 and entries_on_disk == total_entries and position + 22 + comment_length <= end
+    return False
+
+
+def find_zip_signature(data: bytes, start: int, end: Optional[int] = None) -> int:
+    if end is None:
+        end = len(data)
     best = -1
-    for signature in signatures:
-        position = index_of_bytes(data, signature, start)
-        if position != -1 and (best == -1 or position < best):
-            best = position
+    for signature in (b"PK\x03\x04", b"PK\x05\x06"):
+        position = data.find(signature, start, end)
+        while position != -1:
+            if valid_zip_signature_at(data, position, end):
+                if best == -1 or position < best:
+                    best = position
+                break
+            position = data.find(signature, position + 1, end)
     return best
 
 
@@ -899,15 +1125,31 @@ _SHORT_PATTERN_STARTS = {
     "php-short-echo": re.compile(rb"\s*(?:[#'\"$]|//|/\*)|[\t\n\r -~]{6}"),
     "asp-tag": re.compile(rb"\s*(?:--|//|/\*)|[\t\n\r -~]{12}"),
 }
+_MARKUP_DELIMITERS = b" \t\n\f\r/>:"
+_MARKUP_CONTEXT_IDS = frozenset(("svg", "svg-root", "html-root"))
+_MARKUP_DELIMITER_IDS = frozenset(("html-doctype",)) | HTML_ACTIVE_TAG_IDS
 
 
-def _find_short_pattern(data: bytes, pattern) -> int:
-    """Find a short marker in a binary format only where text follows it.
+def has_markup_end(data: bytes, start: int, end: int) -> bool:
+    """Whether a matched tag has a plausible mostly textual tag ending."""
+    limit = min(end, start + 768)
+    for index in range(start, limit):
+        value = data[index]
+        if value == 0x3E:
+            return True
+        if value == 0x3C or value == 0x7F:
+            return False
+        if value < 32 and value not in (9, 10, 12, 13):
+            return False
+    return False
 
-    ``<%`` alone occurs about once in every 64 KiB of compressed data, so in an
-    ordinary photo the bare marker says nothing.
-    """
-    folded = data.lower()
+
+def _find_short_pattern(data: bytes, pattern, end: Optional[int] = None) -> int:
+    """Find a short marker only where the following bytes look like markup or code."""
+    if end is None:
+        end = len(data)
+    end = min(end, len(data))
+    folded = data[:end].lower()
     needle = pattern.lower.encode("ascii")
     position = folded.find(needle)
     checks = 0
@@ -916,19 +1158,20 @@ def _find_short_pattern(data: bytes, pattern) -> int:
         if checks > _MAX_SHORT_PATTERN_CHECKS:
             return position  # Too many to check one by one, so fail closed.
         after = position + len(needle)
-        if pattern.id == "svg" or pattern.id in HTML_ACTIVE_TAG_IDS:
-            if data[after:after + 1] in (b" ", b"\t", b"\n", b"\f", b"\r", b"/", b">", b":"):
+        if pattern.id in _MARKUP_CONTEXT_IDS or pattern.id in _MARKUP_DELIMITER_IDS:
+            if after < end and data[after] in _MARKUP_DELIMITERS:
+                if pattern.id not in _MARKUP_CONTEXT_IDS or has_markup_end(data, after, end):
+                    return position
+        elif pattern.id in _SHORT_PATTERN_STARTS:
+            if _SHORT_PATTERN_STARTS[pattern.id].match(data, after, end):
                 return position
-        elif _SHORT_PATTERN_STARTS[pattern.id].match(data, after):
-            return position
-        else:
-            window = data[after:after + 64]
+            window = data[after:min(end, after + 64)]
             closing = window.find(_SHORT_PATTERN_CLOSERS[pattern.id])
             if closing != -1:
                 window = window[:closing]
             readable = sum(1 for value in window if value in _TEXT_BYTES)
             # PHP needs no closing tag at the end of a file.
-            at_end = closing == -1 and after + len(window) == len(data)
+            at_end = closing == -1 and after + len(window) == end
             if 0 < closing < 8 or (at_end and window):
                 if readable == len(window):
                     return position
@@ -941,7 +1184,7 @@ def _find_short_pattern(data: bytes, pattern) -> int:
 def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
     if format_name in _TEXT_FORMATS:
         return scan_ascii_patterns(data, patterns, 0)
-    short_ids = ("svg", "php-short-echo", "asp-tag") + tuple(sorted(HTML_ACTIVE_TAG_IDS))
+    short_ids = ("svg", "svg-root", "html-root", "html-doctype", "php-short-echo", "asp-tag") + tuple(sorted(HTML_ACTIVE_TAG_IDS))
     found = scan_ascii_patterns(data, [pattern for pattern in patterns if pattern.id not in short_ids], 0)
     for pattern in patterns:
         if pattern.id in short_ids:
@@ -949,6 +1192,44 @@ def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
             if position != -1:
                 found.append((pattern, position))
     return sorted(found, key=lambda item: item[1])
+
+
+def scan_regions_for_patterns(regions: Sequence, patterns: Sequence) -> List[dict]:
+    hits = []
+    for region in regions:
+        for pattern, position in scan_raw_patterns(region["data"], patterns, "binary"):
+            hits.append({"pattern": pattern, "position": position + region["position"], "source": region["kind"]})
+    hits.sort(key=lambda item: item["position"])
+    return hits
+
+
+def scan_image_document_patterns(regions: Sequence) -> List[dict]:
+    hits = []
+    for region in regions:
+        patterns = [
+            pattern for pattern in IMAGE_DOCUMENT_POLYGLOT_PATTERNS
+            if pattern.id != "xml-declaration" or region["kind"] != "metadata"
+        ]
+        for pattern, position in scan_raw_patterns(region["data"], patterns, "binary"):
+            hits.append({"pattern": pattern, "position": position + region["position"], "source": region["kind"]})
+    hits.sort(key=lambda item: item["position"])
+    return hits
+
+
+def scan_late_signature_prefix(data: bytes, sniffed) -> List[dict]:
+    """Scan text before a late container signature for active HTML tags."""
+    offset = getattr(sniffed, "offset", 0)
+    if offset <= 0:
+        return []
+    prefix = data[:offset]
+    hits = []
+    for pattern in GENERIC_ACTIVE_PATTERNS:
+        if pattern.id not in HTML_ACTIVE_TAG_IDS:
+            continue
+        position = _find_short_pattern(prefix, pattern)
+        if position != -1:
+            hits.append({"pattern": pattern, "position": position})
+    return hits
 
 
 def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
@@ -969,6 +1250,7 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
 
     if png_needed():
         png_metadata = inspect_png_metadata(data)
+    regions = image_scan_regions(data, sniffed.format, png_metadata) if image_format else []
 
     if policy.scan_active_content:
         if sniffed.format == "pdf" or pdf_header_offset(data) != -1:
@@ -978,44 +1260,29 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
 
         patterns = []
         for pattern in GENERIC_ACTIVE_PATTERNS:
-            if sniffed.format == "html" and pattern.id == "html-doctype":
+            if pattern.id in HTML_ACTIVE_TAG_IDS:
                 continue
-            if sniffed.format == "html" and pattern.id in HTML_ACTIVE_TAG_IDS:
-                # In a document that is HTML these tags are the format itself.
-                # They only betray hidden markup inside a binary container.
+            if sniffed.format == "html" and pattern.id == "html-doctype":
                 continue
             if sniffed.format == "svg" and pattern.id in ("script-tag", "svg", "html-doctype", "iframe", "object", "embed"):
                 continue
             patterns.append(pattern)
         active_patterns = set()
-        for pattern, position in scan_raw_patterns(data, patterns, sniffed.format):
+        if image_format:
+            raw_hits = scan_regions_for_patterns(regions, patterns)
+        else:
+            raw_hits = [{"pattern": pattern, "position": position} for pattern, position in scan_raw_patterns(data, patterns, sniffed.format)]
+        raw_hits.extend(scan_late_signature_prefix(data, sniffed))
+        raw_hits.sort(key=lambda item: item["position"])
+        for hit in raw_hits:
+            pattern = hit["pattern"]
+            if pattern.id in active_patterns:
+                continue
             active_patterns.add(pattern.id)
             findings.append(make_finding(ERROR["ACTIVE_CONTENT"], "file bytes contain active markup or server-side code", {
-                "position": position,
+                "position": hit["position"],
                 "pattern": pattern.id,
             }))
-        if sniffed.format == "png":
-            compressed_hits, png_scan_limited = scan_png_compressed_text(png_metadata, patterns)
-            if png_scan_limited:
-                add_png_scan_limit_finding()
-            for hit in compressed_hits:
-                if hit["pattern"].id in active_patterns:
-                    continue
-                active_patterns.add(hit["pattern"].id)
-                findings.append(make_finding(ERROR["ACTIVE_CONTENT"], "compressed PNG text contains active markup or server-side code", {
-                    "position": hit["position"],
-                    "pattern": hit["pattern"].id,
-                }))
-            inflated = inflated_png_image_data(data)
-            if inflated is not None:
-                for pattern, position in scan_raw_patterns(inflated["data"], patterns, "png"):
-                    if pattern.id in active_patterns:
-                        continue
-                    active_patterns.add(pattern.id)
-                    findings.append(make_finding(ERROR["ACTIVE_CONTENT"], "inflated PNG image data contains active markup or server-side code", {
-                        "position": position,
-                        "pattern": pattern.id,
-                    }))
 
     if policy.scan_polyglots and image_format:
         embedded_seen = set()
@@ -1030,34 +1297,27 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
                 "actual": source,
             }))
 
-        pdf_at = pdf_header_offset(data)
-        if pdf_at != -1:
-            add_embedded("pdf-signature", pdf_at, "file-bytes")
-        zip_at = find_zip_signature(data, 2)
+        zip_at = -1
+        for region in regions:
+            position = find_zip_signature(region["data"], 0)
+            if position != -1:
+                absolute = position + region["position"]
+                if zip_at == -1 or absolute < zip_at:
+                    zip_at = absolute
         if zip_at != -1:
             findings.append(make_finding(ERROR["POLYGLOT"], "image contains an embedded ZIP or JAR signature", {"position": zip_at, "pattern": "zip-signature"}))
-        for pattern, position in scan_ascii_patterns(data, IMAGE_DOCUMENT_POLYGLOT_PATTERNS, 1):
-            add_embedded(pattern.id, position, "file-bytes")
+        for hit in scan_image_document_patterns(regions):
+            add_embedded(hit["pattern"].id, hit["position"], hit["source"])
         for hit in scan_image_binary_signatures(data, sniffed.format, png_metadata):
             add_embedded(hit["id"], hit["position"], "structured-image-region")
         if sniffed.format == "png":
-            compressed_hits, png_scan_limited = scan_png_compressed_text(png_metadata, IMAGE_DOCUMENT_POLYGLOT_PATTERNS)
-            if png_scan_limited:
-                add_png_scan_limit_finding()
-            for hit in compressed_hits:
-                add_embedded(hit["pattern"].id, hit["position"], "png-text")
-            inflated = inflated_png_image_data(data)
-            if inflated is not None:
-                for pattern, position in scan_ascii_patterns(inflated["data"], IMAGE_DOCUMENT_POLYGLOT_PATTERNS, 0):
-                    add_embedded(pattern.id, position, "png-image-data")
-                for hit in scan_embedded_binary_signatures(inflated["data"], 0):
-                    add_embedded(hit["id"], hit["position"] + inflated["position"], "png-image-data")
             logical_end = png_logical_end(data)
             if logical_end != -1 and logical_end < len(data):
                 findings.append(make_finding(ERROR["TRAILING_DATA"], "PNG contains data after the IEND chunk", {
                     "position": logical_end,
                     "actual": len(data) - logical_end,
                 }))
-    elif sniffed.format == "png" and png_metadata is not None and png_metadata.get("limited") and policy.scan_active_content:
+
+    if sniffed.format == "png" and png_metadata is not None and png_metadata.get("limited"):
         add_png_scan_limit_finding()
     return findings

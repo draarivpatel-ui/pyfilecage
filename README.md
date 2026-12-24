@@ -80,11 +80,31 @@ names and bounded Flate object streams. SVG scanning detects the dangerous
 constructs listed in this README. It is not a sanitizer that makes active SVG
 safe to serve inline.
 
-The two or three bytes of `<%`, `<?=`, `/JS` and `/AA` also turn up by chance in
-compressed pictures. In binary formats they count only when readable text, a
-comment or a matching value follows, so code that is deliberately mixed with
-binary bytes can be missed there. Longer markers such as `<?php` and `<script`
-are always reported.
+Raster images are scanned over the whole file. Embedded executable and
+container signatures (ELF, PE, Mach-O, Java class, WASM, OLE compound document,
+SQLite) are validated against enough header fields that chance cannot produce
+them inside compressed picture data. An embedded ZIP archive is detected through
+a validated end of central directory record in the last 65,557 bytes, the window
+ZIP readers search, with disk, count, offset, and size fields that agree and a
+central directory where they say, including archives with bytes in front and
+ZIP64 chains; in metadata and trailing regions a validated local file header
+counts as well. `<script`, `<iframe`, `<object`, `<embed`, and `<!doctype html` with their tag
+context (a delimiter and a mostly textual tag ending), `<?php` followed by white
+space, and `%PDF-` inside the first 1,024 bytes count anywhere in the file, as
+they did in 1.1.1.
+
+The two or three bytes of `<%`, `<?=`, `<svg`, `/JS` and `/AA` also turn up by
+chance in compressed pictures. They count only when enough readable text or
+white space follows, computed so that chance stays under one in a million per
+3 MB file, and for `<%` and `<?=` the following bytes must read as code the way
+the language reads it: the closing tag inside printable text, or end of file,
+with string literals and comments counted as neutral code bytes, so hiding
+binary bytes inside them does not smuggle a payload past the scan. Fragments
+too short to carry an executable payload can pass. `/JS` and `/AA` count in PDF
+name context only. An XML declaration `<?xml` never counts inside a picture,
+because cameras write XML trailers. A file that only starts like a picture but
+whose structure cannot be walked is scanned over the whole file like an unknown
+binary.
 
 ## Quick start
 

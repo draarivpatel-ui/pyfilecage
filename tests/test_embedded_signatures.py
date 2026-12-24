@@ -14,7 +14,11 @@ WASM = b"\x00asm\x01\x00\x00\x00" + b"\x00" * 8
 ZSTD = b"\x28\xb5\x2f\xfd" + b"\x00" * 8
 OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 8
 SQLITE = ascii_bytes("SQLite format 3\x00") + b"\x01" * 16
-JAVA_CLASS = b"\xca\xfe\xba\xbe" + b"\x00" * 12
+JAVA_CLASS = b"\xca\xfe\xba\xbe" + b"\x00\x00\x00\x34" + b"\x00" * 8
+
+
+def macho_bytes():
+    return b"\xcf\xfa\xed\xfe" + b"\x07\x00\x00\x01" + b"\x02\x00\x00\x00" + b"\x00" * 20
 
 
 def pe_bytes():
@@ -89,6 +93,24 @@ class EmbeddedBinarySignatureTest(unittest.TestCase):
     def test_java_class_after_jpeg_end(self):
         result = validate(jpeg(4, 4) + JAVA_CLASS, "photo.jpg", "image/jpeg")
         self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_macho_after_jpeg_end(self):
+        result = validate(jpeg(4, 4) + macho_bytes(), "photo.jpg", "image/jpeg")
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_zstd_at_the_start_of_jpeg_trailing(self):
+        result = validate(jpeg(4, 4) + ZSTD, "photo.jpg", "image/jpeg")
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_incomplete_signatures_are_not_flagged(self):
+        bad_elf = b"\x7fELF\x00\x01\x01\x00" + b"\x00" * 16
+        bad_java = b"\xca\xfe\xba\xbe" + b"\x00" * 12
+        bad_macho = b"\xcf\xfa\xed\xfe" + b"\x00" * 20
+        bad_zstd = b"xx" + ZSTD
+        for label, payload in (("elf", bad_elf), ("java", bad_java), ("macho", bad_macho), ("zstd", bad_zstd)):
+            with self.subTest(label=label):
+                result = validate(jpeg(4, 4) + payload, "photo.jpg", "image/jpeg")
+                self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"), label)
 
     def test_elf_after_png_iend(self):
         data = png() + ELF

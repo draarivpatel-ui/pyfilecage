@@ -203,7 +203,7 @@ class BypassTests(unittest.TestCase):
         for payload in (b"<?=/*" + filler + b"*/`$_GET[0]`?>", b"<?=#" + filler + b"\n`$_GET[0]`?>", b"<?='" + filler + b"'.`$_GET[0]`?>",
                         b"<?=system(/*" + filler + b"*/$_GET[0])?>", b"<%/*" + filler + b"*/ out.print(1); %>", b"<%--" + filler + b"--%>"):
             with self.subTest(payload=payload[:12]):
-                self.assertIn("FILECAGE_ACTIVE_CONTENT", codes(inspect_file_bytes(jpeg(payload + filler))))
+                self.assertIn("FILECAGE_ACTIVE_CONTENT", codes(inspect_file_bytes(jpeg(b"") + payload + filler)))
 
     def test_binary_comment_after_a_short_pdf_name_is_still_a_key(self):
         noise = b"\x81\x92\xa3\xb4\xc5\xd6\xe7\xf8" * 3

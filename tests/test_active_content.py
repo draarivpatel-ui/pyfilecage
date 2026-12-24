@@ -5,7 +5,7 @@ import zlib
 
 from helpers import (
     ascii_bytes, bmp, case_methods, compressed_object_stream_pdf, compressed_text_png,
-    concat_bytes, gif, jpeg, pdf, png, svg, validate, webp_vp8, has_finding,
+    concat_bytes, gif, jpeg, pdf, png, svg, validate, webp_vp8, zip_bytes, has_finding,
 )
 from pyfilecage import validate_upload
 
@@ -269,7 +269,7 @@ class PdfTargetedTest(unittest.TestCase):
         self.assertTrue(any(getattr(item, "token", None) == "/JAVASCRIPT" for item in result.findings))
 
 
-ZIP_LOCAL = ascii_bytes("PK\x03\x04payload")
+ZIP_LOCAL = zip_bytes([{"name": "META-INF/MANIFEST.MF", "data": "x"}])
 ZIP_END = b"PK\x05\x06" + bytes(18)
 POLYGLOT_FORMATS = [
     ("PNG", lambda: png(1, 1), "image.png", "image/png"),
@@ -297,7 +297,7 @@ class ImagePolyglotTest(unittest.TestCase):
 
 class PolyglotTargetedTest(unittest.TestCase):
     def test_gifar_style_trailer_rejected(self):
-        result = validate(concat_bytes(gif(), ascii_bytes("PK\x03\x04META-INF/MANIFEST.MF")), "avatar.gif", "image/gif")
+        result = validate(concat_bytes(gif(), ZIP_LOCAL), "avatar.gif", "image/gif")
         self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
 
     def test_png_nonzip_trailing_data_rejected(self):

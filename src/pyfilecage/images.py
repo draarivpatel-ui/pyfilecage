@@ -25,45 +25,75 @@ def parse_png_dimensions(data: bytes) -> Optional[ImageDimensions]:
         return None
     if len(data) < 33 or u32be(data, 8) != 13 or ascii_at(data, 12, 4) != "IHDR":
         return None
-    return _make_dimensions("png", u32be(data, 16), u32be(data, 20))
+    width, height = u32be(data, 16), u32be(data, 20)
+    if width == 0 or height == 0:
+        return None
+    # Some decoders let a second header replace the first, so the largest counts.
+    position = 33
+    while position + 8 <= len(data):
+        chunk_type = data[position + 4:position + 8]
+        if chunk_type == b"IDAT":
+            break
+        if chunk_type == b"IHDR" and position + 16 <= len(data):
+            width = max(width, u32be(data, position + 8))
+            height = max(height, u32be(data, position + 12))
+        position += 12 + u32be(data, position)
+    return _make_dimensions("png", width, height)
 
 
 JPEG_SOF_MARKERS = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF))
 
 
 def parse_jpeg_dimensions(data: bytes) -> Optional[ImageDimensions]:
-    """Walk JPEG markers monotonically until a start-of-frame segment is found."""
+    """Walk JPEG markers monotonically and return the largest frame before the scan.
+
+    Some decoders let a second start-of-frame segment replace the first.
+    """
     if not bytes_equal_at(data, 0, b"\xff\xd8"):
         return None
+    size = None
     position = 2
     for _segments in range(1024):
+        if size is not None:
+            # Decoders skip stray bytes here.
+            position = data.find(b"\xff", position)
+            if position < 0:
+                return size
         if position >= len(data) or data[position] != 0xFF:
             return None
         while position < len(data) and data[position] == 0xFF:
             position += 1
         if position >= len(data):
-            return None
+            return size
         marker = data[position]
         position += 1
         if marker == 0x00:
-            return None
-        if marker == 0x01 or 0xD0 <= marker <= 0xD9:
-            if marker == 0xD9:
+            if size is None:
                 return None
             continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD9:
+            if marker == 0xD9:
+                return size
+            continue
         if position + 2 > len(data):
-            return None
+            return size
         segment_length = u16be(data, position)
-        if segment_length < 2 or position + segment_length > len(data):
+        if segment_length < 2:
             return None
+        if position + segment_length > len(data):
+            return size
         if marker in JPEG_SOF_MARKERS:
             if segment_length < 7:
                 return None
             height = u16be(data, position + 3)
             width = u16be(data, position + 5)
-            return _make_dimensions("jpeg", width, height)
+            if size is not None:
+                width, height = max(width, size.width), max(height, size.height)
+            size = _make_dimensions("jpeg", width, height)
+            if size is None:
+                return None
         if marker == 0xDA:
-            return None
+            return size
         position += segment_length
     return None
 
@@ -71,7 +101,30 @@ def parse_jpeg_dimensions(data: bytes) -> Optional[ImageDimensions]:
 def parse_gif_dimensions(data: bytes) -> Optional[ImageDimensions]:
     if ascii_at(data, 0, 6) not in ("GIF87a", "GIF89a") or len(data) < 10:
         return None
-    return _make_dimensions("gif", u16le(data, 6), u16le(data, 8))
+    width, height = u16le(data, 6), u16le(data, 8)
+    if width == 0 or height == 0:
+        return None
+    # A frame may reach outside the logical screen and decoders then grow the
+    # canvas, so the largest frame counts as well.
+    position = 13 + (3 << ((data[10] & 7) + 1) if len(data) > 10 and data[10] & 0x80 else 0)
+    while position < len(data):
+        block = data[position]
+        if block == 0x3B:
+            break
+        if block == 0x2C and position + 10 <= len(data):
+            width = max(width, u16le(data, position + 1) + u16le(data, position + 5))
+            height = max(height, u16le(data, position + 3) + u16le(data, position + 7))
+            flags = data[position + 9]
+            position += 11 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
+        elif block == 0x21:
+            position += 2
+        else:
+            position += 1
+            continue
+        while position < len(data) and data[position]:
+            position += data[position] + 1
+        position += 1
+    return _make_dimensions("gif", width, height)
 
 
 def parse_webp_dimensions(data: bytes) -> Optional[ImageDimensions]:

@@ -16,7 +16,7 @@ from .images import inspect_image_dimensions
 from .models import ValidationResult, make_finding
 from .policy import MIME_TOKEN_RE, Policy, merge_policy, normalize_policy
 from .scanners import scan_active_and_polyglot
-from .sniff import sniff_file_type
+from .sniff import CSV_TYPE, TEXT_TYPE, sniff_file_type
 
 _POSIX_NOFOLLOW_DIR_FD_OPEN = (
     os.name == "posix"
@@ -228,6 +228,12 @@ def _validate_upload_internal(input_value: Any, policy: Policy, transfer: Option
         findings.append(make_finding(item.code, item.message, item.to_dict(), "warning" if policy.filename_action == "sanitize" else "error"))
 
     source_extension = filename_report.source_extension
+    # CSV and JSON are plain text too, and CSV has no signature of its own. The
+    # same scans run on all of them, so the extension decides which one it is.
+    if source_extension == "txt" and sniffed.format in ("csv", "json"):
+        sniffed = TEXT_TYPE
+    elif source_extension == "csv" and sniffed.format == "text":
+        sniffed = CSV_TYPE
     if not _type_allowlist_permits(policy, sniffed, source_extension):
         findings.append(make_finding(ERROR["TYPE_NOT_ALLOWED"], "verified file type is not in the configured allowlist", {
             "mime": sniffed.mime,

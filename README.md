@@ -12,24 +12,13 @@ The package has no runtime dependencies and does not use `libmagic`, Pillow,
 a subprocess, or a native image decoder. The source checkout contains 868 deterministic
 stdlib `unittest` tests.
 
-## Publication status
+## Install
 
-This repository is prepared for PyPI publication, but publication is a separate
-release step. Do not assume that the PyPI name is live merely because this
-README exists. Until the release is published, install from a verified source
-checkout or an artifact you have built yourself:
-
-```sh
-python3 -m pip install .
-python3 -m unittest discover -s tests
-pyfilecage --help
-```
-
-After publication, the intended install command is:
-
-```sh
+```bash
 python3 -m pip install pyfilecage
 ```
+
+For a source checkout, use `python3 -m pip install .`.
 
 ## Threat model
 
@@ -100,7 +89,13 @@ are always reported.
 ## Quick start
 
 ```python
+import base64
+
 from pyfilecage import validate_upload
+
+uploaded_bytes = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
 
 result = validate_upload({
     "bytes": uploaded_bytes,

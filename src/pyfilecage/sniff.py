@@ -23,14 +23,18 @@ def _sniff_result(mime: str, ext: str, kind: str, format_name: str, executable: 
     return SniffResult(mime, ext, kind, format_name, executable, confident, signature, offset)
 
 
+TEXT_TYPE = _sniff_result("text/plain", "txt", "text", "text", False, True, "utf8-text")
+CSV_TYPE = _sniff_result("text/csv", "csv", "data", "csv", False, True, "text-csv")
+
+
 def zip_entry_names(data: bytes) -> List[str]:
     """Read ZIP entry names from bounded local and central directory metadata."""
     names: List[str] = []
     seen = set()
 
     def add_name(name: str) -> None:
-        normalized = name.lower()
-        if normalized not in seen and len(names) < 128:
+        normalized = name.lower().replace("\\", "/")
+        if normalized not in seen:
             seen.add(normalized)
             names.append(normalized)
 
@@ -39,7 +43,8 @@ def zip_entry_names(data: bytes) -> List[str]:
         if central_offset < 0 or central_size < 0 or central_end > boundary or central_end > len(data):
             return
         position = central_offset
-        entry_limit = min(total_entries, 128)
+        # Every entry takes at least 46 bytes, so the file size bounds this loop.
+        entry_limit = min(total_entries, len(data) // 46)
         for _count in range(entry_limit):
             if position + 46 > len(data) or u32le(data, position) != 0x02014B50:
                 break
@@ -55,7 +60,7 @@ def zip_entry_names(data: bytes) -> List[str]:
             position = end
 
     position = 0
-    for _entry_count in range(64):
+    for _entry_count in range(len(data) // 30):
         if position + 30 > len(data) or u32le(data, position) != 0x04034B50:
             break
         flags = u16le(data, position + 8)
@@ -72,17 +77,23 @@ def zip_entry_names(data: bytes) -> List[str]:
             break
         position = next_position
 
-    eocd_position = -1
-    eocd_search_start = max(0, len(data) - 65557)
-    for position in range(len(data) - 22, eocd_search_start - 1, -1):
-        if u32le(data, position) != 0x06054B50:
-            continue
-        comment_length = u16le(data, position + 20)
-        if comment_length == len(data) - position - 22:
-            eocd_position = position
+    # ZIP readers accept bytes after the end record, so its comment length is not
+    # checked. A few candidates are read because a comment can hold a second one.
+    eocd_positions = []
+    # A record whose comment length fits exactly is always read.
+    for position in range(len(data) - 22, max(0, len(data) - 65557) - 1, -1):
+        if u32le(data, position) == 0x06054B50 and u16le(data, position + 20) == len(data) - position - 22:
+            eocd_positions.append(position)
             break
+    position = len(data)
+    while len(eocd_positions) < 5:
+        position = data.rfind(b"PK\x05\x06", max(0, len(data) - 131072), position)
+        if position == -1:
+            break
+        if position + 22 <= len(data):
+            eocd_positions.append(position)
 
-    if eocd_position != -1:
+    for eocd_position in eocd_positions:
         disk_number = u16le(data, eocd_position + 4)
         central_disk = u16le(data, eocd_position + 6)
         entries_on_disk = u16le(data, eocd_position + 8)
@@ -123,20 +134,21 @@ def zip_entry_names(data: bytes) -> List[str]:
 
 
 def sniff_zip_family(data: bytes) -> SniffResult:
-    names = zip_entry_names(data)
+    names = frozenset(zip_entry_names(data))
+    has_macros = any(name.rsplit("/", 1)[-1] == "vbaproject.bin" for name in names)
     has_content_types = "[content_types].xml" in names
     has_name = lambda name: name in names
 
     if has_content_types and has_name("word/document.xml"):
-        if has_name("word/vbaproject.bin"):
+        if has_macros:
             return _sniff_result("application/vnd.ms-word.document.macroEnabled.12", "docm", "document", "docm", True, True, "zip-ooxml-macro")
         return _sniff_result("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx", "document", "docx", False, True, "zip-ooxml")
     if has_content_types and has_name("xl/workbook.xml"):
-        if has_name("xl/vbaproject.bin"):
+        if has_macros:
             return _sniff_result("application/vnd.ms-excel.sheet.macroEnabled.12", "xlsm", "document", "xlsm", True, True, "zip-ooxml-macro")
         return _sniff_result("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", "document", "xlsx", False, True, "zip-ooxml")
     if has_content_types and has_name("ppt/presentation.xml"):
-        if has_name("ppt/vbaproject.bin"):
+        if has_macros:
             return _sniff_result("application/vnd.ms-powerpoint.presentation.macroEnabled.12", "pptm", "document", "pptm", True, True, "zip-ooxml-macro")
         return _sniff_result("application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx", "document", "pptx", False, True, "zip-ooxml")
     if "meta-inf/manifest.mf" in names:
@@ -346,11 +358,39 @@ def looks_like_json(text: str) -> bool:
     return strict_json_validator(trimmed)
 
 
+def _csv_rows(text: str, limit: int) -> List[str]:
+    """Split rows at line breaks outside quotes, as RFC 4180 section 2 rule 6."""
+    rows: List[str] = []
+    # Parts and counts are kept so that a long quoted field is not read again
+    # for every line it spans.
+    parts: List[str] = []
+    quotes = 0
+    length = 0
+    for line in text.split("\n"):
+        parts.append(line)
+        quotes += line.count('"')
+        length += len(line) + 1
+        if quotes % 2:
+            if length > 65536:
+                break
+            continue
+        row = "\n".join(parts)
+        parts = []
+        quotes = length = 0
+        if row:
+            rows.append(row)
+            if len(rows) >= limit:
+                return rows
+    if parts:
+        rows.append("\n".join(parts))
+    return rows
+
+
 def looks_like_csv(text: str) -> bool:
     trimmed = text.strip()
     if trimmed.startswith("<") or trimmed.startswith("{") or trimmed.startswith("["):
         return False
-    lines = [line for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line][:20]
+    lines = _csv_rows(text.replace("\r\n", "\n").replace("\r", "\n"), 20)
     if len(lines) < 2:
         return False
     counts = []
@@ -437,8 +477,8 @@ def sniff_text_family(data: bytes) -> Optional[SniffResult]:
         return _sniff_result("application/xml", "xml", "markup", "xml", False, True, "text-xml")
 
     if looks_like_csv(without_bom):
-        return _sniff_result("text/csv", "csv", "data", "csv", False, True, "text-csv")
-    return _sniff_result("text/plain", "txt", "text", "text", False, True, "utf8-text")
+        return CSV_TYPE
+    return TEXT_TYPE
 
 
 def is_mp3_frame_start(data: bytes) -> bool:
@@ -524,7 +564,8 @@ def sniff_file_type(input_bytes) -> SniffResult:
         return _sniff_result("image/webp", "webp", "image", "webp", False, True, "riff")
     if ascii_at(data, 0, 4) == "RIFF" and ascii_at(data, 8, 4) == "WAVE":
         return _sniff_result("audio/wav", "wav", "media", "wav", False, True, "riff")
-    if ascii_at(data, 0, 2) == "BM":
+    # A bitmap header always holds NUL bytes. Text such as "BMI,age" does not.
+    if ascii_at(data, 0, 2) == "BM" and valid_utf8_text(data) is None:
         return _sniff_result("image/bmp", "bmp", "image", "bmp", False, True, "magic")
     if bytes_equal_at(data, 0, b"\x00\x00\x01\x00"):
         return _sniff_result("image/vnd.microsoft.icon", "ico", "image", "ico", False, True, "magic")

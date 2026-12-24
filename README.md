@@ -9,7 +9,7 @@ rejects executable and active content, detects common polyglots, and produces a
 safe storage filename.
 
 The package has no runtime dependencies and does not use `libmagic`, Pillow,
-a subprocess, or a native image decoder. The source checkout contains 850 deterministic
+a subprocess, or a native image decoder. The source checkout contains 868 deterministic
 stdlib `unittest` tests.
 
 ## Publication status
@@ -90,6 +90,12 @@ PDF scanning is a security scanner, not a full PDF parser. It scans direct PDF
 names and bounded Flate object streams. SVG scanning detects the dangerous
 constructs listed in this README. It is not a sanitizer that makes active SVG
 safe to serve inline.
+
+The two or three bytes of `<%`, `<?=`, `/JS` and `/AA` also turn up by chance in
+compressed pictures. In binary formats they count only when readable text, a
+comment or a matching value follows, so code that is deliberately mixed with
+binary bytes can be missed there. Longer markers such as `<?php` and `<script`
+are always reported.
 
 ## Quick start
 
@@ -267,15 +273,17 @@ HEIF, TIFF little-endian and big-endian, PDF, ZIP, DOCX, XLSX, PPTX, macro-beari
 DOCM, XLSM, and PPTM, JAR, GZIP, ZSTD, TAR, MP3, MP4, QuickTime, OGG, WAV,
 FLAC, WebM, Matroska, WASM, ELF, PE or DOS executables, Mach-O, Java class
 files, shebang scripts, HTML, SVG, XML, strict UTF-8 plain text, JSON, and
-consistent-column CSV. Leading XML processing instructions do not hide an SVG or XML root element.
+consistent-column CSV. In `validate_upload` a `.csv` name is accepted for any
+plain text, and a `.txt` name for CSV and JSON text. Leading XML processing instructions do not hide an SVG or XML root element.
 
 ### `inspect_image_dimensions(data)`
 
 Returns `ImageDimensions(format, width, height, pixels)` for PNG, JPEG, GIF,
 WebP, and BMP, or `None` when the relevant binary header is malformed or
-unsupported. JPEG uses an iterative marker walk for SOF0, SOF1, SOF2, SOF3,
-SOF5, SOF6, SOF7, SOF9, SOF10, SOF11, SOF13, SOF14, and SOF15. No image decoder
-is invoked.
+unsupported. The largest size counts when a PNG, JPEG or GIF states more than
+one, such as the screen and the frames of a GIF. JPEG uses an iterative marker
+walk for SOF0, SOF1, SOF2, SOF3, SOF5, SOF6, SOF7, SOF9, SOF10, SOF11, SOF13,
+SOF14, and SOF15. No image decoder is invoked.
 
 ### `validate_upload(input_value, policy=None)`
 

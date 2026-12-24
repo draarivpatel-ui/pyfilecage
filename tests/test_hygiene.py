@@ -109,7 +109,7 @@ class PackagingMetadataHygieneTest(unittest.TestCase):
     def test_project_name_version_and_python_floor(self):
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "pyfilecage"', text)
-        self.assertIn('version = "1.0.0"', text)
+        self.assertIn('version = "1.1.0"', text)
         self.assertIn('requires-python = ">=3.9"', text)
 
     def test_zero_runtime_dependencies(self):

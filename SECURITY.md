@@ -7,7 +7,7 @@ vulnerabilities, not ordinary bugs.
 
 | Version | Supported |
 | --- | --- |
-| 1.0.x | Yes |
+| 1.x | Yes |
 
 ## Reporting
 

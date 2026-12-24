@@ -31,6 +31,9 @@ GENERIC_ACTIVE_PATTERNS = (
 )
 
 
+_TEXT_BYTES = frozenset((9, 10, 13)) | frozenset(range(32, 127))
+
+
 def _is_hex_digit(value: int) -> bool:
     return (48 <= value <= 57) or (65 <= value <= 70) or (97 <= value <= 102)
 
@@ -164,8 +167,54 @@ def has_interesting_pdf_stream_type(positions: List[Tuple[int, str]]) -> bool:
     return False
 
 
-PDF_OBJECT_SEPARATOR = rb"(?:[\x00\t\n\x0c\r ]|%[^\r\n]*(?:\r\n|\r|\n))+"
-PDF_OBJECT_HEADER_RE = re.compile(rb"(?<![0-9])\d+" + PDF_OBJECT_SEPARATOR + rb"\d+" + PDF_OBJECT_SEPARATOR + rb"obj(?![A-Za-z0-9_])")
+_PDF_WS = rb"[\x00\t\n\x0c\r ]"
+_PDF_PLAIN_HEADER_RE = re.compile(rb"(?<![0-9])\d+" + _PDF_WS + rb"+\d+" + _PDF_WS + rb"+obj(?![A-Za-z0-9_])")
+_PDF_COMMENTED_HEADER_RE = re.compile(rb"(?<![0-9])\d+(?=(?:" + _PDF_WS + rb"+\d+)?" + _PDF_WS + rb"*%)")
+_PDF_WS_RUN_RE = re.compile(_PDF_WS + rb"*")
+_PDF_COMMENT_RE = re.compile(rb"%[^\r\n]*(?:\r\n|\r|\n)")
+_PDF_DIGITS_RE = re.compile(rb"\d+")
+_PDF_OBJ_RE = re.compile(rb"obj(?![A-Za-z0-9_])")
+
+
+def find_pdf_object_headers(data: bytes) -> Tuple[List[Tuple[int, int]], bool]:
+    """Find ``N G obj`` headers, also when comments separate the three tokens.
+
+    A single regular expression that allows comments is quadratic on input such
+    as ``1 %1 %1 %``. Headers with comments are therefore walked by hand with a
+    byte budget. Running out of budget is reported so the caller fails closed.
+    """
+    headers = {match.start(): match.end() for match in _PDF_PLAIN_HEADER_RE.finditer(data)}
+    budget = 4 * len(data) + 65536
+
+    def skip_separator(position: int) -> int:
+        nonlocal budget
+        start = position
+        while True:
+            position = _PDF_WS_RUN_RE.match(data, position).end()
+            comment = _PDF_COMMENT_RE.match(data, position) if data[position:position + 1] == b"%" else None
+            if comment is None:
+                if data[position:position + 1] == b"%":
+                    budget -= len(data) - start
+                    return -1
+                budget -= position - start
+                return position if position > start else -1
+            position = comment.end()
+            if position - start > budget:
+                budget = -1
+                return -1
+
+    for match in _PDF_COMMENTED_HEADER_RE.finditer(data):
+        if budget < 0:
+            return sorted(headers.items()), True
+        position = skip_separator(_PDF_DIGITS_RE.match(data, match.start()).end())
+        generation = _PDF_DIGITS_RE.match(data, position) if position != -1 else None
+        if generation is None:
+            continue
+        position = skip_separator(generation.end())
+        keyword = _PDF_OBJ_RE.match(data, position) if position != -1 else None
+        if keyword is not None:
+            headers[match.start()] = keyword.end()
+    return sorted(headers.items()), budget < 0
 
 
 def _stream_data_start(data: bytes, stream_at: int) -> Tuple[int, bool]:
@@ -180,19 +229,17 @@ def _stream_data_start(data: bytes, stream_at: int) -> Tuple[int, bool]:
 
 
 def collect_compressed_pdf_names(data: bytes, names: set) -> bool:
-    object_matches = list(PDF_OBJECT_HEADER_RE.finditer(data))
+    object_matches, scan_limited = find_pdf_object_headers(data)
     if not object_matches:
-        return index_of_ascii_fold(data, "stream", 0) != -1
+        return scan_limited or index_of_ascii_fold(data, "stream", 0) != -1
 
-    scan_limited = False
     interesting_streams = 0
     output_bytes = 0
     skip_before = 0
-    for object_index, match in enumerate(object_matches):
-        if match.start() < skip_before or interesting_streams >= 64 or output_bytes >= 4194304:
+    for object_index, (header_start, body_start) in enumerate(object_matches):
+        if header_start < skip_before or interesting_streams >= 64 or output_bytes >= 4194304:
             continue
-        body_start = match.end()
-        object_end = object_matches[object_index + 1].start() if object_index + 1 < len(object_matches) else len(data)
+        object_end = object_matches[object_index + 1][0] if object_index + 1 < len(object_matches) else len(data)
         object_probe, terminator, terminator_relative = mask_pdf_object_prefix(data[body_start:object_end])
         endobj_relative = terminator_relative if terminator == "endobj" else -1
         stream_relative = terminator_relative if terminator == "stream" else -1
@@ -253,12 +300,30 @@ def collect_compressed_pdf_names(data: bytes, names: set) -> bool:
 PDF_ACTIVE_NAMES = frozenset(("JAVASCRIPT", "JS", "LAUNCH", "OPENACTION", "AA", "EMBEDDEDFILE", "EMBEDDEDFILES", "URI"))
 
 
+# Two-letter names turn up by chance in compressed image and font streams, so in
+# raw bytes they count only next to other text or before the value their key needs.
+# A comment may hold any bytes, so its start is enough.
+_PDF_SHORT_NAME = rb"/[^\x00-\x20%()<>\[\]{}/]{2,6}" + _PDF_WS + rb"*"
+_PDF_VALUE_START = rb"%|\d+(?:" + _PDF_WS + rb"+\d|" + _PDF_WS + rb"*%)"
+_PDF_SHORT_NAME_VALUE_RES = {
+    "JS": re.compile(_PDF_SHORT_NAME + rb"(?:[(<]|" + _PDF_VALUE_START + rb")"),
+    "AA": re.compile(_PDF_SHORT_NAME + rb"(?:<<|" + _PDF_VALUE_START + rb")"),
+}
+
+
+def _is_text_around(data: bytes, position: int) -> bool:
+    window = data[max(0, position - 12):position + 16]
+    return sum(1 for value in window if value in _TEXT_BYTES) >= len(window) - 2
+
+
 def scan_pdf_active_content(data: bytes, policy) -> List[Finding]:
     findings = []
     names = set()
     positions = collect_pdf_name_positions(data)
-    for _position, name in positions:
-        names.add(name)
+    for position, name in positions:
+        value_re = _PDF_SHORT_NAME_VALUE_RES.get(name)
+        if value_re is None or name in names or _is_text_around(data, position) or value_re.match(data, position):
+            names.add(name)
     scan_limited = collect_compressed_pdf_names(data, names)
     for name in sorted(names):
         if name not in PDF_ACTIVE_NAMES:
@@ -309,7 +374,8 @@ def local_xml_name(name: str) -> str:
 
 
 def _xml_name_char(char: str) -> bool:
-    return char.isascii() and (char.isalnum() or char in "_-.:")
+    # Names may be non-ASCII, for example a prefix in <\u00e9:script>.
+    return not char.isspace() and char not in "<>/=?\"'"
 
 
 class XmlTag:
@@ -340,7 +406,13 @@ def scan_xml_tags(text: str) -> List[XmlTag]:
             continue
         quote = ""
         end = -1
-        for index in range(start + 1, len(text)):
+        if text.startswith("<?", start):
+            # Quotes have no meaning in a processing instruction: only ?> ends it.
+            end_instruction = text.find("?>", start + 2)
+            if end_instruction == -1:
+                break
+            end = end_instruction + 1
+        for index in range(start + 1, len(text) if end == -1 else 0):
             char = text[index]
             if quote:
                 if char == quote:
@@ -378,7 +450,7 @@ def scan_xml_tags(text: str) -> List[XmlTag]:
     return tags
 
 
-_XML_ATTRIBUTE_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))")
+_XML_ATTRIBUTE_RE = re.compile(r"(?<![^\s\"'<>/=])([^\s\"'<>/=]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))")
 
 
 def parse_xml_attributes(raw_tag: str) -> List[dict]:
@@ -411,10 +483,18 @@ def decode_css_escapes(text: str) -> str:
     return _CSS_ESCAPE_RE.sub(replace, text)
 
 
-_CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*))\)", re.IGNORECASE)
+# Only the start of the URL matters. The closing quote and parenthesis are not
+# required because CSS closes both at the end of the stylesheet.
+_CSS_URL_RE = re.compile(r"url\(\s*[\"']?([^()\"']*)", re.IGNORECASE)
 _CSS_IMAGE_SET_RE = re.compile(r"image-set\((?:[^()\"']|\"[^\"]*\"|'[^']*'|\([^()]*\))*\)?", re.IGNORECASE)
 _CSS_STRING_RE = re.compile(r"\"([^\"]*)\"|'([^']*)'")
-_CSS_ACTIVE_URL_PREFIXES = ("http:", "https:", "//", "javascript:", "data:")
+_REMOTE_URL_PREFIXES = ("http:", "https:", "//")
+_CSS_ACTIVE_URL_PREFIXES = _REMOTE_URL_PREFIXES + ("javascript:", "data:")
+
+
+def _starts_with_url_prefix(value: str, prefixes: Tuple[str, ...] = _REMOTE_URL_PREFIXES) -> bool:
+    # Browsers read a backslash as a slash in http URLs, so \\\\host is //host.
+    return compact_scheme_value(value).replace("\\", "/").startswith(prefixes)
 
 
 def scan_svg_css(text: str, add_once) -> None:
@@ -422,15 +502,12 @@ def scan_svg_css(text: str, add_once) -> None:
     if re.search(r"@import\b", decoded, re.IGNORECASE):
         add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS imports an external stylesheet", {"pattern": "css-import"})
     for match in _CSS_URL_RE.finditer(decoded):
-        raw = match.group(1) if match.group(1) is not None else (match.group(2) if match.group(2) is not None else (match.group(3) or ""))
-        value = compact_scheme_value(raw)
-        if value.startswith(_CSS_ACTIVE_URL_PREFIXES):
+        if _starts_with_url_prefix(match.group(1), _CSS_ACTIVE_URL_PREFIXES):
             add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS references a remote or active resource", {"pattern": "css-external-url"})
     # image-set() also loads plain quoted strings as image URLs.
     for match in _CSS_IMAGE_SET_RE.finditer(decoded):
         for string in _CSS_STRING_RE.finditer(match.group(0)):
-            value = compact_scheme_value(string.group(1) if string.group(1) is not None else string.group(2))
-            if value.startswith(_CSS_ACTIVE_URL_PREFIXES):
+            if _starts_with_url_prefix(string.group(1) if string.group(1) is not None else string.group(2), _CSS_ACTIVE_URL_PREFIXES):
                 add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG CSS references a remote or active resource", {"pattern": "css-external-url"})
 
 
@@ -458,7 +535,7 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
     if re.search(r"<!entity\b", text, re.IGNORECASE):
         add_once(ERROR["SVG_XXE"], "SVG contains an entity declaration", {"pattern": "entity"})
 
-    remote_reference_elements = {"use", "image", "feimage", "link"}
+    remote_reference_elements = {"use", "image", "feimage", "link", "base"}
     remote_reference_attributes = {"src", "srcset", "data", "poster"}
     animation_elements = {"set", "animate", "animatetransform", "animatemotion"}
     for tag in scan_xml_tags(text):
@@ -481,12 +558,12 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
                 value = compact_scheme_value(attribute["value"])
                 if value.startswith(("javascript:", "data:")):
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG contains an active href scheme", {"pattern": value.split(":", 1)[0] + "-href"})
-                if not tag.processing and element_name in remote_reference_elements and value.startswith(("http:", "https:", "//")):
+                if not tag.processing and element_name in remote_reference_elements and _starts_with_url_prefix(value):
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG element references a remote resource", {"pattern": "remote-" + element_name})
             if not tag.processing and attribute["localName"] in remote_reference_attributes:
                 # XHTML elements can appear directly inside SVG; srcset holds a list of URLs.
                 values = attribute["value"].split(",") if attribute["localName"] == "srcset" else [attribute["value"]]
-                if any(compact_scheme_value(value).startswith(("http:", "https:", "//")) for value in values):
+                if any(_starts_with_url_prefix(value) for value in values):
                     add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG element references a remote resource", {"pattern": "remote-" + attribute["localName"]})
 
         if not tag.processing and element_name in animation_elements:
@@ -498,6 +575,8 @@ def scan_svg_active_content(data: bytes) -> List[Finding]:
                     value = compact_scheme_value(attribute["value"])
                     if "javascript:" in value or "data:" in value:
                         add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG animation assigns an active href scheme", {"pattern": "animated-active-href"})
+                    if any(_starts_with_url_prefix(part) for part in attribute["value"].split(";")):
+                        add_once(ERROR["SVG_ACTIVE_CONTENT"], "SVG animation assigns a remote href", {"pattern": "animated-remote-href"})
 
     scan_svg_css(text, add_once)
     return findings
@@ -593,6 +672,68 @@ def find_zip_signature(data: bytes, start: int) -> int:
     return best
 
 
+_TEXT_FORMATS = frozenset(("svg", "html", "xml", "json", "csv", "text", "shebang"))
+_SHORT_PATTERN_CLOSERS = {"php-short-echo": b"?>", "asp-tag": b"%>"}
+# Compressed data holds each marker about 16 times per MiB.
+_MAX_SHORT_PATTERN_CHECKS = 4096
+# Code can go on after a comment or string that holds any bytes, so such a start or
+# a run of readable text is enough. The runs are long enough to be rare by chance.
+_SHORT_PATTERN_STARTS = {
+    "php-short-echo": re.compile(rb"\s*(?:[#'\"$]|//|/\*)|[\t\n\r -~]{6}"),
+    "asp-tag": re.compile(rb"\s*(?:--|//|/\*)|[\t\n\r -~]{12}"),
+}
+
+
+def _find_short_pattern(data: bytes, pattern) -> int:
+    """Find a short marker in a binary format only where text follows it.
+
+    ``<%`` alone occurs about once in every 64 KiB of compressed data, so in an
+    ordinary photo the bare marker says nothing.
+    """
+    folded = data.lower()
+    needle = pattern.lower.encode("ascii")
+    position = folded.find(needle)
+    checks = 0
+    while position != -1:
+        checks += 1
+        if checks > _MAX_SHORT_PATTERN_CHECKS:
+            return position  # Too many to check one by one, so fail closed.
+        after = position + len(needle)
+        if pattern.id == "svg":
+            if data[after:after + 1] in (b" ", b"\t", b"\n", b"\f", b"\r", b"/", b">", b":"):
+                return position
+        elif _SHORT_PATTERN_STARTS[pattern.id].match(data, after):
+            return position
+        else:
+            window = data[after:after + 64]
+            closing = window.find(_SHORT_PATTERN_CLOSERS[pattern.id])
+            if closing != -1:
+                window = window[:closing]
+            readable = sum(1 for value in window if value in _TEXT_BYTES)
+            # PHP needs no closing tag at the end of a file.
+            at_end = closing == -1 and after + len(window) == len(data)
+            if 0 < closing < 8 or (at_end and window):
+                if readable == len(window):
+                    return position
+            elif len(window) >= 8 and readable * 4 >= len(window) * 3:
+                return position
+        position = folded.find(needle, position + 1)
+    return -1
+
+
+def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
+    if format_name in _TEXT_FORMATS:
+        return scan_ascii_patterns(data, patterns, 0)
+    short_ids = ("svg", "php-short-echo", "asp-tag")
+    found = scan_ascii_patterns(data, [pattern for pattern in patterns if pattern.id not in short_ids], 0)
+    for pattern in patterns:
+        if pattern.id in short_ids:
+            position = _find_short_pattern(data, pattern)
+            if position != -1:
+                found.append((pattern, position))
+    return sorted(found, key=lambda item: item[1])
+
+
 def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
     findings: List[Finding] = []
     if policy.scan_active_content:
@@ -609,7 +750,7 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
                 continue
             patterns.append(pattern)
         active_patterns = set()
-        for pattern, position in scan_ascii_patterns(data, patterns, 0):
+        for pattern, position in scan_raw_patterns(data, patterns, sniffed.format):
             active_patterns.add(pattern.id)
             findings.append(make_finding(ERROR["ACTIVE_CONTENT"], "file bytes contain active markup or server-side code", {
                 "position": position,

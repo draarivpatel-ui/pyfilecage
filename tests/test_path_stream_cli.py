@@ -598,7 +598,7 @@ class CliTest(unittest.TestCase):
 
     def test_version_exit_zero(self):
         code, out, err = self.run_cli(["--version"])
-        self.assertEqual((code, out.strip(), err), (0, "1.0.0", ""))
+        self.assertEqual((code, out.strip(), err), (0, "1.1.0", ""))
 
     def test_valid_png_exit_zero(self):
         path = self.write_temp("image.png", png())

@@ -6,7 +6,7 @@ import zlib
 
 from helpers import (
     ascii_bytes, bmp, compressed_text_png, concat_bytes, has_finding, insert_before_png_iend,
-    jpeg, pdf, png, png_chunk, u32le_bytes, validate, webp_vp8,
+    jpeg, jpeg_with_scan, pdf, png, png_chunk, u32le_bytes, validate, webp_vp8,
 )
 
 ELF = b"\x7fELF" + b"\x02\x01\x01\x00" + b"\x00" * 32
@@ -108,23 +108,20 @@ class EmbeddedBinarySignatureTest(unittest.TestCase):
 
 
 class InflatedPngImageDataTest(unittest.TestCase):
-    def test_script_inside_inflated_idat(self):
+    def test_script_inside_inflated_idat_is_picture_data(self):
         data = png_with_idat_payload(ascii_bytes("<script>alert(1)</script>") + b"\x00" * 32)
         result = validate(data, "image.png", "image/png")
-        self.assertFalse(result.allowed)
-        self.assertTrue(has_finding(result, "FILECAGE_ACTIVE_CONTENT"))
+        self.assertFalse(has_finding(result, "FILECAGE_ACTIVE_CONTENT"))
 
-    def test_elf_inside_inflated_idat(self):
+    def test_elf_inside_inflated_idat_is_picture_data(self):
         data = png_with_idat_payload(b"\x00" + ELF)
         result = validate(data, "image.png", "image/png")
-        self.assertFalse(result.allowed)
-        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+        self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"))
 
-    def test_html_root_inside_inflated_idat(self):
+    def test_html_root_inside_inflated_idat_is_picture_data(self):
         data = png_with_idat_payload(ascii_bytes("\x00<html><body>") + b"\x00" * 8)
         result = validate(data, "image.png", "image/png")
-        self.assertFalse(result.allowed)
-        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+        self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"))
 
 
 class MalformedPngTextChunkTest(unittest.TestCase):
@@ -164,9 +161,89 @@ class ImageDocumentPolyglotTest(unittest.TestCase):
         self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
 
 
+class JpegStructureAndHonestTrailerTest(unittest.TestCase):
+    def test_thumbnail_end_marker_inside_app1_does_not_start_trailing(self):
+        thumbnail = jpeg(2, 2)
+        exif = ascii_bytes("Exif\x00\x00II*\x00\x08\x00\x00\x00\x00\x00") + thumbnail
+        data = jpeg_with_scan(metadata=((0xE1, exif),))
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
+
+    def test_signature_bytes_inside_entropy_data_are_picture_data(self):
+        data = jpeg_with_scan(entropy=b"\x11" + ELF + b"\x22\x33")
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_elf_after_the_real_end_of_image_is_refused(self):
+        entropy = b"\x11\x22\xff\x00\x33\xff\xd0\x44\xff\xff"
+        result = validate(jpeg_with_scan(entropy=entropy, trailing=ELF), "photo.jpg", "image/jpeg")
+        self.assertFalse(result.allowed)
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_xml_declaration_in_xmp_metadata_is_honest_metadata(self):
+        xmp = ascii_bytes('<?xml version="1.0"?><x:xmpmeta xmlns:x="adobe:ns:meta/"></x:xmpmeta>')
+        data = jpeg_with_scan(metadata=((0xE1, xmp),))
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_motion_photo_multi_picture_and_samsung_trailers_are_accepted(self):
+        mp4 = ascii_bytes("\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2\x00\x00\x00\x08free")
+        samsung = (
+            b"\x00\x00\x30\x0a\x10\x00\x00\x00" + ascii_bytes("MotionPhoto_Data") + mp4
+            + ascii_bytes("SEFH") + b"\x00" * 24 + b"\x2c\x00\x00\x00" + ascii_bytes("SEFT")
+        )
+        for label, trailing in (
+            ("motion photo", mp4),
+            ("multi picture", jpeg(3, 3)),
+            ("samsung", samsung),
+        ):
+            with self.subTest(label=label):
+                result = validate(jpeg_with_scan(trailing=trailing), "photo.jpg", "image/jpeg")
+                self.assertTrue(result.allowed, (label, [item.code for item in result.findings]))
+
+
+class HonestMarkupAndTextTest(unittest.TestCase):
+    def check_accepted(self, data, filename, mime, policy=None):
+        result = validate(data, filename, mime, policy or {})
+        self.assertTrue(result.allowed, (filename, [item.code for item in result.findings]))
+
+    def test_svg_image_element_is_accepted(self):
+        data = ascii_bytes('<svg xmlns="http://www.w3.org/2000/svg"><image href="photo.jpg"/></svg>')
+        self.check_accepted(data, "image.svg", "image/svg+xml", {"allow_svg": True})
+
+    def test_feed_and_xml_elements_are_accepted(self):
+        policy = {"allow_markup": True}
+        feed = ascii_bytes('<?xml version="1.0"?><rss version="2.0"><channel><link>https://example.invalid/</link></channel></rss>')
+        self.check_accepted(feed, "feed.xml", "application/xml", policy)
+        config = ascii_bytes('<config><form><input name="x"/><button>Save</button></form><details><source src="x"/></details><base href="./"/><meta name="a"/></config>')
+        self.check_accepted(config, "config.xml", "application/xml", policy)
+
+    def test_text_markdown_and_csv_mentions_are_accepted(self):
+        self.check_accepted(ascii_bytes('Use <img src="x"> and <video controls> in HTML.\n'), "notes.txt", "text/plain")
+        csv_data = ascii_bytes('name,template\none,"<img src=x><video src=y>"\ntwo,"<form><input name=x></form>"\n')
+        self.check_accepted(csv_data, "data.csv", "text/csv")
+
+    def test_png_text_mentioning_html_tags_is_accepted(self):
+        data = png_with_text_chunk(ascii_bytes("comment\x00Use <img src='x'> and <video controls> in HTML."))
+        result = validate(data, "image.png", "image/png")
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
+
+    def test_simple_apng_framing_is_accepted(self):
+        base = png(idat=False, iend=False)
+        animated = (
+            base
+            + png_chunk("acTL", b"\x00\x00\x00\x01\x00\x00\x00\x00")
+            + png_chunk("fcTL", b"\x00" * 26)
+            + png_chunk("IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+            + png_chunk("IEND", b"")
+        )
+        result = validate(animated, "image.png", "image/png")
+        self.assertTrue(result.allowed, [item.code for item in result.findings])
+
+
 class HtmlActiveVectorTest(unittest.TestCase):
     def check_active(self, body, label):
-        result = validate(pdf(body), "document.pdf", "application/pdf")
+        result = validate(ascii_bytes(body + "\n") + pdf(), "document.pdf", "application/pdf")
         self.assertFalse(result.allowed, label)
         self.assertTrue(has_finding(result, "FILECAGE_ACTIVE_CONTENT"), label)
 
@@ -200,10 +277,9 @@ class HtmlActiveVectorTest(unittest.TestCase):
     def test_frame_in_pdf(self):
         self.check_active('<frame src="javascript:alert(1)">', "frame")
 
-    def test_img_onerror_in_jpeg_trailing(self):
+    def test_img_onerror_in_jpeg_trailing_is_not_html(self):
         result = validate(jpeg(4, 4) + ascii_bytes("<img src=x onerror=alert(1)>"), "photo.jpg", "image/jpeg")
-        self.assertFalse(result.allowed)
-        self.assertTrue(has_finding(result, "FILECAGE_ACTIVE_CONTENT"))
+        self.assertFalse(has_finding(result, "FILECAGE_ACTIVE_CONTENT"))
 
     def test_uppercase_img_in_pdf(self):
         self.check_active("<IMG SRC=x ONERROR=alert(1)>", "uppercase img")

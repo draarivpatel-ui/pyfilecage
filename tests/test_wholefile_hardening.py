@@ -250,7 +250,10 @@ class ZipEndRecordValidationTest(unittest.TestCase):
                 validate(base_jpeg() + tail, "photo.jpg", "image/jpeg")
 
     def test_compressed_png_text_follows_the_same_rules_as_plain_text(self):
-        for text, safe in ((b"use <% here", True), (b"width <svg", True), (ASP, False), (PHP, False), (SVG, False)):
+        for text, safe in ((b"use <% here", True), (b"width <svg", True),
+                           (b"<?= the short tag prints a value in a template", True),
+                           (b"<% this opens a block in an old template", True),
+                           (ASP, False), (PHP, False), (SVG, False)):
             for name, payload in (("tEXt", b"note\x00" + text), ("zTXt", b"note\x00\x00" + zlib.compress(text))):
                 with self.subTest(text=text, chunk=name):
                     data = insert_before_png_iend(png(), png_chunk(name, payload))

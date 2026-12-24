@@ -15,6 +15,7 @@ from ._util import (
     u16le,
     u32be,
     u32le,
+    u64le,
 )
 from .errors import ERROR
 from .models import Finding, make_finding
@@ -1474,10 +1475,11 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
         raw_hits = [{"pattern": pattern, "position": position} for pattern, position in scan_raw_patterns(data, patterns, sniffed.format)]
         if image_format:
             # Inflated PNG text exists only decompressed, so the whole-file pass
-            # cannot see it; scan those region payloads as text of their own.
+            # cannot see it. The same context checks apply, so a text gives the
+            # same result whether the picture stores it compressed or not.
             for region in regions:
                 if region.get("inflated"):
-                    for pattern, position in scan_raw_patterns(region["data"], patterns, "text"):
+                    for pattern, position in scan_raw_patterns(region["data"], patterns, sniffed.format):
                         raw_hits.append({"pattern": pattern, "position": position + region["position"]})
         raw_hits.extend(scan_late_signature_prefix(data, sniffed))
         raw_hits.sort(key=lambda item: item["position"])

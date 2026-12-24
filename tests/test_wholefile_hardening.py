@@ -15,8 +15,8 @@ import zipfile
 import zlib
 
 from helpers import (
-    ascii_bytes, bmp, concat_bytes, gif, has_finding, jpeg_segment, jpeg_with_scan,
-    png_chunk, u16be_bytes, u32be_bytes, u32le_bytes, validate, webp_vp8,
+    ascii_bytes, bmp, concat_bytes, gif, has_finding, insert_before_png_iend, jpeg_segment, jpeg_with_scan,
+    png, png_chunk, u16be_bytes, u32be_bytes, u32le_bytes, validate, webp_vp8,
 )
 
 
@@ -33,10 +33,17 @@ def real_zip(content=b"PWNED-BY-EMBEDDED-ZIP\n", ff_safe=False):
 
 
 def real_zip64():
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
-        archive.writestr("payload.txt", b"PWNED-BY-EMBEDDED-ZIP\n")
-    return buffer.getvalue()
+    """A small archive whose end record points to a ZIP64 record and locator.
+
+    zipfile writes these only for huge archives, so they are added by hand.
+    """
+    data = real_zip()
+    at = data.rindex(b"PK\x05\x06")
+    entries, size, offset = struct.unpack("<HII", data[at + 10:at + 20])
+    record = b"PK\x06\x06" + struct.pack("<QHHIIQQQQ", 44, 45, 45, 0, 0, entries, entries, size, offset)
+    locator = b"PK\x06\x07" + struct.pack("<IQI", 0, at, 1)
+    end = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    return data[:at] + record + locator + end
 
 
 ZIP = real_zip()
@@ -229,8 +236,25 @@ class ZipEndRecordValidationTest(unittest.TestCase):
         expect_polyglot(self, data, "photo.jpg", "image/jpeg")
 
     def test_zip64_archive_in_trailing_is_refused(self):
-        data = base_jpeg() + real_zip64()
-        expect_polyglot(self, data, "photo.jpg", "image/jpeg")
+        archive = real_zip64()
+        self.assertIn(b"PK\x06\x06", archive)
+        with zipfile.ZipFile(io.BytesIO(archive)) as opened:
+            self.assertEqual(opened.namelist(), ["payload.txt"])
+        expect_polyglot(self, base_jpeg() + archive, "photo.jpg", "image/jpeg")
+
+    def test_zip64_end_records_alone_are_refused_or_accepted_without_an_error(self):
+        archive = real_zip64()
+        records = archive[archive.index(b"PK\x06\x06"):]
+        for tail in (records, records[56:], records[76:]):
+            with self.subTest(length=len(tail)):
+                validate(base_jpeg() + tail, "photo.jpg", "image/jpeg")
+
+    def test_compressed_png_text_follows_the_same_rules_as_plain_text(self):
+        for text, safe in ((b"use <% here", True), (b"width <svg", True), (ASP, False), (PHP, False), (SVG, False)):
+            for name, payload in (("tEXt", b"note\x00" + text), ("zTXt", b"note\x00\x00" + zlib.compress(text))):
+                with self.subTest(text=text, chunk=name):
+                    data = insert_before_png_iend(png(), png_chunk(name, payload))
+                    self.assertEqual(validate(data, "image.png", "image/png").allowed, safe)
 
     def test_eocd_with_comment_and_image_bytes_after_is_refused(self):
         buffer = io.BytesIO()

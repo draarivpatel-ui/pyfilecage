@@ -406,6 +406,31 @@ class PhpTagWhitespaceTest(unittest.TestCase):
         result = validate(base_jpeg() + ASP, "photo.jpg", "image/jpeg")
         self.assertFalse(result.allowed, "asp attack was allowed")
 
+    def test_binary_inside_string_then_closer_in_code_is_refused(self):
+        # bytes inside a string literal are neutral the way the language reads
+        # them, but the closing tag after the literal is a code position, so
+        # this shape is refused. What must stay accepted is the closer hiding
+        # inside the noise of the literal itself, the next test.
+        payload = b"<?=`\x00\xff\xfe binary junk`?>"
+        data = jpeg_insert_before_eoi(base_jpeg(), payload)
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertFalse(result.allowed, "closer at a code position after the literal was allowed")
+
+    def test_quote_then_noise_then_closer_is_not_code(self):
+        # the exact false-positive shape measured on the honest corpus: a quote
+        # byte after the marker, then noise holding the closer inside the "literal"
+        noise = bytes((index * 31 + 7) % 256 for index in range(64)).replace(b"\xff", b"\xfe")
+        payload = b'<%"' + noise[:10] + b"%>" + noise[10:30] + b'"' + noise[30:]
+        data = jpeg_with_scan(16, 16, entropy=payload.replace(b"\xff", b"\xfe"))
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertTrue(result.allowed, result.findings)
+
+    def test_printable_attack_with_quotes_still_caught(self):
+        payload = b'<?=system("cat /etc/passwd")?>'
+        data = jpeg_insert_before_eoi(base_jpeg(), payload)
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertFalse(result.allowed, "printable attack with a quoted argument was allowed")
+
     def test_short_fragments_without_context_are_accepted(self):
         # fragments too short to carry a payload slip through and can do nothing
         for fragment in (b"<?=", b"<svg/x;", b"<%\x00\x01"):

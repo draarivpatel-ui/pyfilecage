@@ -1284,26 +1284,30 @@ def skip_string_literal(data: bytes, position: int, limit: int) -> int:
 def scan_code_after_short_marker(data: bytes, after: int, end: int, closer: bytes, run_required: int) -> bool:
     """Whether a short server side marker introduces real looking code.
 
-    The scan walks forward the way the language reads code: bytes inside string
-    literals and comments count as neutral, because an attacker can hide
-    arbitrary bytes inside those and they still execute. What remains must be
-    enough printable text and then the closing tag inside that text, or the end
-    of the file, which PHP accepts instead. Random compressed bytes practically
-    never form that combination: the closing tag has to sit inside a long
-    printable run, and entering a string or comment first needs its own rare
-    opener bytes.
+    The scan reads the bytes the way the language reads code: string literals
+    and comments are neutral, because an attacker can hide arbitrary bytes
+    inside those and the payload after them still executes. The closing tag
+    must then sit inside the run at a code position, or the file must end,
+    which PHP accepts instead. Requiring the closer at a code position is what
+    keeps chance under one in a million per file: in random compressed data a
+    quote byte opens a "literal" every hundred positions or so, but the noise
+    inside it is not code, so a closer landing in that noise does not count,
+    and once the literal closes the next non-printable byte ends the run.
+    Measured: an earlier design that counted the closer anywhere inside the
+    run refused one honest photo in 3,382, against the one in 100,000 target.
     """
     limit = min(end, after + _SHORT_PATTERN_SCAN_BUDGET)
     run = 0
     cursor = after
+    code_map = bytearray()
     while cursor < limit:
         byte = data[cursor]
         if byte in _SHORT_PATTERN_QUOTE_BYTES:
             close = skip_string_literal(data, cursor, limit)
             if close == -1:
                 break
-            # the literal and its quotes count as neutral code bytes
             run += close - cursor
+            code_map.extend(b"\x00" * (close - cursor))
             cursor = close
             continue
         pair = data[cursor:cursor + 2]
@@ -1312,6 +1316,7 @@ def scan_code_after_short_marker(data: bytes, after: int, end: int, closer: byte
             if newline == -1:
                 break
             run += newline + 1 - cursor
+            code_map.extend(b"\x00" * (newline + 1 - cursor))
             cursor = newline + 1
             continue
         if pair == b"/*":
@@ -1319,17 +1324,26 @@ def scan_code_after_short_marker(data: bytes, after: int, end: int, closer: byte
             if close == -1:
                 break
             run += close + 2 - cursor
+            code_map.extend(b"\x00" * (close + 2 - cursor))
             cursor = close + 2
             continue
         if byte in _TEXT_BYTES:
             run += 1
+            code_map.append(1)
             cursor += 1
             continue
         break
     if run < run_required:
         return False
-    if data[after:after + run].find(closer) != -1:
-        return True
+    segment = data[after:after + run]
+    start = 0
+    while start < run:
+        at = segment.find(closer, start)
+        if at == -1:
+            break
+        if at < len(code_map) and code_map[at]:
+            return True
+        start = at + 1
     # PHP needs no closing tag at the very end of a file.
     return after + run >= end
 

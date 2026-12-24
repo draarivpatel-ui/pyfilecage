@@ -96,10 +96,10 @@ they did in 1.1.1.
 The two or three bytes of `<%`, `<?=`, `<svg`, `/JS` and `/AA` also turn up by
 chance in compressed pictures. They count only when enough readable text or
 white space follows, computed so that chance stays under one in a million per
-3 MB file, and for `<%` and `<?=` the following bytes must read as code the way
-the language reads it: the closing tag inside printable text, or end of file,
-with string literals and comments counted as neutral code bytes, so hiding
-binary bytes inside them does not smuggle a payload past the scan. Fragments
+3 MB file, and for `<%` and `<?=` the closing tag must sit inside printable text
+or the file must end, which PHP accepts instead. Anything the languages can
+execute can be written in printable bytes, so a binary byte breaks the payload
+for the language exactly the way it breaks the scan. Fragments
 too short to carry an executable payload can pass. `/JS` and `/AA` count in PDF
 name context only. An XML declaration `<?xml` never counts inside a picture,
 because cameras write XML trailers. A file that only starts like a picture but

@@ -109,7 +109,7 @@ class PackagingMetadataHygieneTest(unittest.TestCase):
     def test_project_name_version_and_python_floor(self):
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "pyfilecage"', text)
-        self.assertIn('version = "1.1.0"', text)
+        self.assertIn('version = "1.1.1"', text)
         self.assertIn('requires-python = ">=3.9"', text)
 
     def test_zero_runtime_dependencies(self):
@@ -153,7 +153,8 @@ class WorkflowHygieneTest(unittest.TestCase):
         text = (ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
         self.assertIn("id-token: write", text)
         self.assertIn("name: pypi", text)
-        self.assertIn("pypa/gh-action-pypi-publish@release/v1", text)
+        self.assertIn("pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086", text)
+        self.assertNotIn("pypa/gh-action-pypi-publish@release/v1", text)
         self.assertNotIn("PYPI" + "_TOKEN", text)
         self.assertNotIn("password:", text)
 

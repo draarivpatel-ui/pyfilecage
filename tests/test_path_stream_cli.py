@@ -739,3 +739,53 @@ class HostileStreamFailureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackPostReadRecheckTest(unittest.TestCase):
+    """Without descriptor-relative opens a swapped parent must still fail closed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_parent_swap_after_open_fails_closed(self):
+        real = self.root / "real"
+        real.mkdir()
+        target = real / "target.png"
+        target.write_bytes(png())
+        outside = self.root / "outside"
+        outside.mkdir()
+        try:
+            os.link(str(target), str(outside / "target.png"))
+        except (OSError, AttributeError):
+            self.skipTest("hardlinks unavailable")
+        original_open = os.open
+        swapped = False
+
+        def open_wrapper(path, flags, *args, **kwargs):
+            nonlocal swapped
+            if not swapped and str(path).endswith("target.png") and kwargs.get("dir_fd") is None:
+                swapped = True
+                moved = self.root / "real-moved"
+                os.rename(str(real), str(moved))
+                try:
+                    real.symlink_to(outside, target_is_directory=True)
+                except (OSError, NotImplementedError):
+                    os.rename(str(moved), str(real))
+                    raise unittest.SkipTest("symlinks unavailable")
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(validation_module, "_POSIX_NOFOLLOW_DIR_FD_OPEN", False), \
+             mock.patch("pyfilecage.validation.os.open", side_effect=open_wrapper):
+            result = validate_file_path(target)
+        self.assertTrue(swapped)
+        self.assertFalse(result.allowed)
+        self.assertTrue(has_finding(result, "FILECAGE_PATH_IO_ERROR"))
+
+    def test_unchanged_fallback_path_passes(self):
+        target = self.root / "target.png"
+        target.write_bytes(png())
+        with mock.patch.object(validation_module, "_POSIX_NOFOLLOW_DIR_FD_OPEN", False):
+            result = validate_file_path(target)
+        self.assertTrue(result.allowed, [item.to_dict() for item in result.findings])

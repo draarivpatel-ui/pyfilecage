@@ -240,6 +240,23 @@ class ZipEndRecordValidationTest(unittest.TestCase):
         data = base_jpeg() + buffer.getvalue() + b"\xff\xd9\xff\xd9"
         expect_polyglot(self, data, "photo.jpg", "image/jpeg")
 
+    def test_fragmented_zip_in_dqt_tables_is_refused_by_its_local_header(self):
+        # a zip chopped into 64 byte quantization tables never assembles for a
+        # reader, but its first local header sits contiguous inside the first
+        # table: validated local headers count anywhere in the file.
+        data = jpeg_insert_after_sof(base_jpeg(), dqt_carrier(ZIP))
+        self.assertIn(ZIP[:30], data, "fixture local header should be contiguous")
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertFalse(result.allowed, "fragmented DQT zip was allowed")
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+
+    def test_zip_local_header_chance_bytes_stay_accepted(self):
+        # PK\x03\x04 followed by fields that fail validation must not fire
+        bad = b"PK\x03\x04" + b"\xff" * 26 + b"junk"
+        data = jpeg_insert_before_eoi(base_jpeg(), bad.replace(b"\xff", b"\xfe"))
+        result = validate(data, "photo.jpg", "image/jpeg")
+        self.assertTrue(result.allowed, result.findings)
+
     def test_random_pk_bytes_in_entropy_are_not_flagged(self):
         # the two bytes PK with junk that fails validation must stay accepted
         noise = bytes((index * 37 + 11) % 256 for index in range(2048))

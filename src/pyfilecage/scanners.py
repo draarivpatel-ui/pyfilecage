@@ -1491,12 +1491,13 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
             }))
 
         zip_at = find_zip_eocd(data)
-        for region in regions:
-            position = find_zip_local_header(region["data"], 0)
-            if position != -1:
-                absolute = position + region["position"]
-                if zip_at == -1 or absolute < zip_at:
-                    zip_at = absolute
+        # A validated local file header carries about 51 fixed bits, so chance
+        # cannot produce one even inside compressed data: it counts anywhere,
+        # which also covers fragmented or partial archives whose end record
+        # no reader can find but whose first member still streams out.
+        local_at = find_zip_local_header(data, 0)
+        if local_at != -1 and (zip_at == -1 or local_at < zip_at):
+            zip_at = local_at
         if zip_at != -1:
             findings.append(make_finding(ERROR["POLYGLOT"], "image contains an embedded ZIP or JAR signature", {"position": zip_at, "pattern": "zip-signature"}))
         pdf_at = pdf_header_offset(data)

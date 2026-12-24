@@ -65,7 +65,7 @@ def jpeg(width=1, height=1, *, marker=0xC0, components=1, length_override=None, 
     out += bytes((0xFF, marker)) + u16be_bytes(segment_length)
     if not no_dimension_payload:
         out += bytes((8,)) + u16be_bytes(height) + u16be_bytes(width) + bytes((components,))
-        for _index in range(components * 3):
+        for _index in range(components):
             out += bytes((1, 0x11, 0))
     if trailing_fill:
         out += b"\x00" * trailing_fill

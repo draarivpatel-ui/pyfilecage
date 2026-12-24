@@ -13,6 +13,7 @@ from ._util import (
     index_of_bytes,
     scan_ascii_patterns,
     u32be,
+    u32le,
 )
 from .errors import ERROR
 from .models import Finding, make_finding
@@ -28,6 +29,59 @@ GENERIC_ACTIVE_PATTERNS = (
     define_pattern("php-tag", "<?php"),
     define_pattern("php-short-echo", "<?="),
     define_pattern("asp-tag", "<%"),
+    define_pattern("html-img-tag", "<img"),
+    define_pattern("html-image-tag", "<image"),
+    define_pattern("html-body-tag", "<body"),
+    define_pattern("html-meta-tag", "<meta"),
+    define_pattern("html-form-tag", "<form"),
+    define_pattern("html-input-tag", "<input"),
+    define_pattern("html-base-tag", "<base"),
+    define_pattern("html-link-tag", "<link"),
+    define_pattern("html-frame-tag", "<frame"),
+    define_pattern("html-frameset-tag", "<frameset"),
+    define_pattern("html-applet-tag", "<applet"),
+    define_pattern("html-video-tag", "<video"),
+    define_pattern("html-audio-tag", "<audio"),
+    define_pattern("html-source-tag", "<source"),
+    define_pattern("html-marquee-tag", "<marquee"),
+    define_pattern("html-details-tag", "<details"),
+    define_pattern("html-select-tag", "<select"),
+    define_pattern("html-textarea-tag", "<textarea"),
+    define_pattern("html-button-tag", "<button"),
+    define_pattern("html-keygen-tag", "<keygen"),
+)
+
+# Tag names whose elements can execute script, navigate, or load remote content
+# without a script element. They need a tag delimiter after the name so that the
+# plain word inside binary data or prose is not mistaken for markup.
+HTML_ACTIVE_TAG_IDS = frozenset((
+    "html-img-tag", "html-image-tag", "html-body-tag", "html-meta-tag", "html-form-tag",
+    "html-input-tag", "html-base-tag", "html-link-tag", "html-frame-tag", "html-frameset-tag",
+    "html-applet-tag", "html-video-tag", "html-audio-tag", "html-source-tag", "html-marquee-tag",
+    "html-details-tag", "html-select-tag", "html-textarea-tag", "html-button-tag", "html-keygen-tag",
+))
+
+IMAGE_DOCUMENT_POLYGLOT_PATTERNS = (
+    define_pattern("pdf-signature", "%PDF-"),
+    define_pattern("html-doctype", "<!doctype html"),
+    define_pattern("html-root", "<html"),
+    define_pattern("xml-declaration", "<?xml"),
+    define_pattern("svg-root", "<svg"),
+)
+
+EMBEDDED_BINARY_SIGNATURES = (
+    ("elf-executable", b"\x7fELF"),
+    ("wasm-executable", b"\x00asm\x01\x00\x00\x00"),
+    ("macho-executable", b"\xfe\xed\xfa\xce"),
+    ("macho-executable", b"\xce\xfa\xed\xfe"),
+    ("macho-executable", b"\xfe\xed\xfa\xcf"),
+    ("macho-executable", b"\xcf\xfa\xed\xfe"),
+    ("macho-executable", b"\xca\xfe\xba\xbf"),
+    ("macho-executable", b"\xbf\xba\xfe\xca"),
+    ("java-class-executable", b"\xca\xfe\xba\xbe"),
+    ("zstd-archive", b"\x28\xb5\x2f\xfd"),
+    ("ole-container", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+    ("sqlite-container", b"SQLite format 3\x00"),
 )
 
 
@@ -71,7 +125,7 @@ def collect_pdf_names(data: bytes, names: set) -> None:
 def _inflate_capped(data: bytes, cap: int) -> Tuple[bytes, bool]:
     decompressor = zlib.decompressobj()
     output = decompressor.decompress(data, cap)
-    limited = bool(decompressor.unconsumed_tail) or not decompressor.eof
+    limited = bool(decompressor.unconsumed_tail) or bool(decompressor.unused_data) or not decompressor.eof
     return output, limited
 
 
@@ -608,17 +662,25 @@ def zero_byte_index(data: bytes, start: int, end: int) -> int:
     return -1
 
 
-def scan_png_compressed_text(data: bytes, patterns: Sequence) -> Tuple[List[dict], bool]:
-    hits = []
-    scan_limited = False
+PNG_COMPRESSED_TEXT_STREAM_CAP = 1048576
+PNG_COMPRESSED_TEXT_TOTAL_CAP = 4194304
+PNG_CHUNK_CAP = 1024
+
+
+def inspect_png_metadata(data: bytes) -> dict:
+    """Walk PNG chunks and collect text chunks and binary regions to scan.
+
+    Compressed text is only trusted when the zlib stream is consumed exactly;
+    malformed or incomplete framing marks the scan as limited so the caller
+    fails closed instead of skipping the hidden bytes.
+    """
+    metadata = {"text_chunks": [], "binary_slices": [], "limited": False}
     if not bytes_equal_at(data, 0, b"\x89PNG\r\n\x1a\n"):
-        return hits, scan_limited
+        return metadata
     position = 8
     output_bytes = 0
+    saw_iend = False
     while True:
-        if output_bytes >= 4194304:
-            scan_limited = True
-            break
         if position + 12 > len(data):
             break
         length = u32be(data, position)
@@ -633,33 +695,188 @@ def scan_png_compressed_text(data: bytes, patterns: Sequence) -> Tuple[List[dict
         if chunk_type in ("zTXt", "iTXt"):
             keyword_end = zero_byte_index(data, data_start, min(data_end, data_start + 80))
             compressed_start = -1
+            uncompressed_text_start = -1
+            malformed_text_chunk = False
             if keyword_end > data_start:
                 if chunk_type == "zTXt":
                     if keyword_end + 1 < data_end and data[keyword_end + 1] == 0:
                         compressed_start = keyword_end + 2
-                else:
-                    compression_flag = data[keyword_end + 1] if keyword_end + 1 < data_end else -1
-                    compression_method = data[keyword_end + 2] if keyword_end + 2 < data_end else -1
+                    else:
+                        malformed_text_chunk = True
+                elif keyword_end + 2 < data_end:
+                    compression_flag = data[keyword_end + 1]
+                    compression_method = data[keyword_end + 2]
                     language_end = zero_byte_index(data, keyword_end + 3, data_end)
                     translated_end = -1 if language_end == -1 else zero_byte_index(data, language_end + 1, data_end)
+                    text_start = data_end if translated_end == -1 else translated_end + 1
                     if compression_flag == 1 and compression_method == 0 and translated_end != -1:
-                        compressed_start = translated_end + 1
-            if compressed_start != -1 and compressed_start < data_end:
-                try:
-                    inflated, limited = _inflate_capped(data[compressed_start:data_end], 1048576)
-                    output_bytes += len(inflated)
-                    if limited:
-                        scan_limited = True
-                    for pattern, _position in scan_ascii_patterns(inflated, patterns, 0):
-                        hits.append({"pattern": pattern, "position": data_start})
-                except (zlib.error, ValueError):
-                    scan_limited = True
+                        compressed_start = text_start
+                    elif compression_flag == 0 and compression_method == 0 and translated_end != -1:
+                        uncompressed_text_start = text_start
+                    else:
+                        malformed_text_chunk = True
+                else:
+                    malformed_text_chunk = True
+            else:
+                malformed_text_chunk = True
+            if compressed_start != -1 and compressed_start <= data_end:
+                if output_bytes >= PNG_COMPRESSED_TEXT_TOTAL_CAP:
+                    metadata["limited"] = True
+                else:
+                    stream_cap = min(PNG_COMPRESSED_TEXT_STREAM_CAP, PNG_COMPRESSED_TEXT_TOTAL_CAP - output_bytes)
+                    try:
+                        inflated, limited = _inflate_capped(data[compressed_start:data_end], stream_cap)
+                        if limited:
+                            output_bytes += stream_cap
+                            metadata["limited"] = True
+                        else:
+                            output_bytes += len(inflated)
+                            metadata["text_chunks"].append({"data": inflated, "position": data_start})
+                            metadata["binary_slices"].append({"data": inflated, "position": compressed_start})
+                    except (zlib.error, ValueError):
+                        output_bytes += stream_cap
+                        metadata["limited"] = True
+            elif uncompressed_text_start != -1:
+                metadata["binary_slices"].append({"data": data[uncompressed_text_start:data_end], "position": uncompressed_text_start})
+            elif malformed_text_chunk:
+                metadata["limited"] = True
+        elif chunk_type != "IDAT" and chunk_type and chunk_type[0].islower():
+            metadata["binary_slices"].append({"data": data[data_start:data_end], "position": data_start})
+        if chunk_type == "IEND":
+            saw_iend = True
+            metadata["binary_slices"].append({"data": data[end:], "position": end})
+            break
+        position = end
+    if not saw_iend:
+        metadata["limited"] = True
+    return metadata
+
+
+def scan_png_compressed_text(metadata: dict, patterns: Sequence) -> Tuple[List[dict], bool]:
+    hits = []
+    for chunk in metadata["text_chunks"]:
+        for pattern, _position in scan_ascii_patterns(chunk["data"], patterns, 0):
+            hits.append({"pattern": pattern, "position": chunk["position"]})
+    return hits, bool(metadata["limited"])
+
+
+def inflated_png_image_data(data: bytes) -> Optional[dict]:
+    """Inflate the concatenated IDAT stream of a PNG, fully bounded."""
+    if not bytes_equal_at(data, 0, b"\x89PNG\r\n\x1a\n"):
+        return None
+    parts = []
+    total_compressed = 0
+    first_data_start = -1
+    position = 8
+    while True:
+        if position + 12 > len(data):
+            return None
+        length = u32be(data, position)
+        chunk_type = ascii_at(data, position + 4, 4)
+        if length < 0 or length > 0x7FFFFFFF:
+            return None
+        data_start = position + 8
+        data_end = data_start + length
+        end = position + 12 + length
+        if end > len(data):
+            return None
+        if chunk_type == "IDAT" and length > 0:
+            if total_compressed + length > 4194304:
+                return None
+            if first_data_start == -1:
+                first_data_start = data_start
+            parts.append(data[data_start:data_end])
+            total_compressed += length
         if chunk_type == "IEND":
             break
         position = end
-    if output_bytes >= 4194304:
-        scan_limited = True
-    return hits, scan_limited
+    if not parts:
+        return None
+    try:
+        inflated, limited = _inflate_capped(b"".join(parts), 4194304)
+    except (zlib.error, ValueError):
+        return None
+    if limited:
+        return None
+    return {"data": inflated, "position": first_data_start}
+
+
+def scan_embedded_binary_signatures(data: bytes, start: int = 0) -> List[dict]:
+    """Find executable and container signatures hidden inside a byte region.
+
+    The MZ scan only reports a PE executable when the real PE header pointer
+    and signature are present, so a chance MZ pair in compressed data is not
+    an executable finding.
+    """
+    output = []
+    seen = set()
+
+    def add(signature_id: str, position: int) -> None:
+        if signature_id not in seen:
+            seen.add(signature_id)
+            output.append({"id": signature_id, "position": position})
+
+    for signature_id, needle in EMBEDDED_BINARY_SIGNATURES:
+        position = index_of_bytes(data, needle, start)
+        if position != -1:
+            add(signature_id, position)
+    search = start
+    while search < len(data):
+        position = index_of_bytes(data, b"MZ", search)
+        if position == -1:
+            break
+        pe_offset = u32le(data, position + 0x3C) if position + 0x40 <= len(data) else -1
+        if 0 <= pe_offset < 4096 and bytes_equal_at(data, position + pe_offset, b"PE\x00\x00"):
+            add("pe-executable", position)
+            break
+        search = position + 1
+    return output
+
+
+def scan_binary_slice(data: bytes, start: int, end: int, output: list, seen: set) -> None:
+    if end <= start:
+        return
+    for hit in scan_embedded_binary_signatures(data[start:end], 0):
+        if hit["id"] not in seen:
+            seen.add(hit["id"])
+            output.append({"id": hit["id"], "position": hit["position"] + start})
+
+
+def scan_png_binary_signatures(metadata: dict) -> List[dict]:
+    output = []
+    seen = set()
+    for slice_info in metadata["binary_slices"]:
+        if not slice_info["data"]:
+            continue
+        for hit in scan_embedded_binary_signatures(slice_info["data"], 0):
+            if hit["id"] not in seen:
+                seen.add(hit["id"])
+                output.append({"id": hit["id"], "position": hit["position"] + slice_info["position"]})
+    return output
+
+
+def scan_image_binary_signatures(data: bytes, format_name: str, png_metadata: Optional[dict]) -> List[dict]:
+    """Scan the regions of an image that are not pixel data for embedded payloads."""
+    if format_name == "png":
+        return scan_png_binary_signatures(png_metadata or {"binary_slices": []})
+    output = []
+    seen = set()
+    trailing_start = -1
+    if format_name == "jpeg":
+        end_of_image = index_of_bytes(data, b"\xff\xd9", 2)
+        if end_of_image != -1:
+            trailing_start = end_of_image + 2
+    elif format_name == "webp" and len(data) >= 12 and ascii_at(data, 0, 4) == "RIFF" and ascii_at(data, 8, 4) == "WEBP":
+        declared_end = 8 + u32le(data, 4)
+        if 12 <= declared_end <= len(data):
+            trailing_start = declared_end
+    elif format_name == "bmp" and len(data) >= 14:
+        declared_end = u32le(data, 2)
+        if 14 <= declared_end <= len(data):
+            trailing_start = declared_end
+    if trailing_start != -1:
+        scan_binary_slice(data, trailing_start, len(data), output, seen)
+    return output
 
 
 def find_zip_signature(data: bytes, start: int) -> int:
@@ -699,7 +916,7 @@ def _find_short_pattern(data: bytes, pattern) -> int:
         if checks > _MAX_SHORT_PATTERN_CHECKS:
             return position  # Too many to check one by one, so fail closed.
         after = position + len(needle)
-        if pattern.id == "svg":
+        if pattern.id == "svg" or pattern.id in HTML_ACTIVE_TAG_IDS:
             if data[after:after + 1] in (b" ", b"\t", b"\n", b"\f", b"\r", b"/", b">", b":"):
                 return position
         elif _SHORT_PATTERN_STARTS[pattern.id].match(data, after):
@@ -724,7 +941,7 @@ def _find_short_pattern(data: bytes, pattern) -> int:
 def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
     if format_name in _TEXT_FORMATS:
         return scan_ascii_patterns(data, patterns, 0)
-    short_ids = ("svg", "php-short-echo", "asp-tag")
+    short_ids = ("svg", "php-short-echo", "asp-tag") + tuple(sorted(HTML_ACTIVE_TAG_IDS))
     found = scan_ascii_patterns(data, [pattern for pattern in patterns if pattern.id not in short_ids], 0)
     for pattern in patterns:
         if pattern.id in short_ids:
@@ -736,6 +953,23 @@ def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
 
 def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
     findings: List[Finding] = []
+    image_format = sniffed.format in ("png", "jpeg", "gif", "webp", "bmp")
+    png_metadata = None
+    png_scan_limit_reported = False
+
+    def png_needed() -> bool:
+        return sniffed.format == "png" and (policy.scan_active_content or (policy.scan_polyglots and image_format))
+
+    def add_png_scan_limit_finding() -> None:
+        nonlocal png_scan_limit_reported
+        if png_scan_limit_reported:
+            return
+        png_scan_limit_reported = True
+        findings.append(make_finding(ERROR["PNG_TEXT_SCAN_LIMIT"], "PNG compressed metadata scan was incomplete because a safety limit was reached or compressed metadata could not be fully decoded", {"actual": "incomplete-scan"}))
+
+    if png_needed():
+        png_metadata = inspect_png_metadata(data)
+
     if policy.scan_active_content:
         if sniffed.format == "pdf" or pdf_header_offset(data) != -1:
             findings.extend(scan_pdf_active_content(data, policy))
@@ -745,6 +979,10 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
         patterns = []
         for pattern in GENERIC_ACTIVE_PATTERNS:
             if sniffed.format == "html" and pattern.id == "html-doctype":
+                continue
+            if sniffed.format == "html" and pattern.id in HTML_ACTIVE_TAG_IDS:
+                # In a document that is HTML these tags are the format itself.
+                # They only betray hidden markup inside a binary container.
                 continue
             if sniffed.format == "svg" and pattern.id in ("script-tag", "svg", "html-doctype", "iframe", "object", "embed"):
                 continue
@@ -757,7 +995,9 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
                 "pattern": pattern.id,
             }))
         if sniffed.format == "png":
-            compressed_hits, png_scan_limited = scan_png_compressed_text(data, patterns)
+            compressed_hits, png_scan_limited = scan_png_compressed_text(png_metadata, patterns)
+            if png_scan_limited:
+                add_png_scan_limit_finding()
             for hit in compressed_hits:
                 if hit["pattern"].id in active_patterns:
                     continue
@@ -766,21 +1006,58 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
                     "position": hit["position"],
                     "pattern": hit["pattern"].id,
                 }))
-            if png_scan_limited:
-                findings.append(make_finding(ERROR["PNG_TEXT_SCAN_LIMIT"], "compressed PNG text scan reached a safety limit or malformed stream"))
+            inflated = inflated_png_image_data(data)
+            if inflated is not None:
+                for pattern, position in scan_raw_patterns(inflated["data"], patterns, "png"):
+                    if pattern.id in active_patterns:
+                        continue
+                    active_patterns.add(pattern.id)
+                    findings.append(make_finding(ERROR["ACTIVE_CONTENT"], "inflated PNG image data contains active markup or server-side code", {
+                        "position": position,
+                        "pattern": pattern.id,
+                    }))
 
-    if policy.scan_polyglots and sniffed.format in ("png", "jpeg", "gif", "webp", "bmp"):
+    if policy.scan_polyglots and image_format:
+        embedded_seen = set()
+
+        def add_embedded(signature_id: str, position: int, source: str) -> None:
+            if signature_id in embedded_seen:
+                return
+            embedded_seen.add(signature_id)
+            findings.append(make_finding(ERROR["POLYGLOT"], "image contains an embedded document, executable, or archive signature", {
+                "position": position,
+                "pattern": signature_id,
+                "actual": source,
+            }))
+
         pdf_at = pdf_header_offset(data)
         if pdf_at != -1:
-            findings.append(make_finding(ERROR["POLYGLOT"], "image contains an embedded PDF signature", {"position": pdf_at, "pattern": "pdf-signature"}))
+            add_embedded("pdf-signature", pdf_at, "file-bytes")
         zip_at = find_zip_signature(data, 2)
         if zip_at != -1:
             findings.append(make_finding(ERROR["POLYGLOT"], "image contains an embedded ZIP or JAR signature", {"position": zip_at, "pattern": "zip-signature"}))
+        for pattern, position in scan_ascii_patterns(data, IMAGE_DOCUMENT_POLYGLOT_PATTERNS, 1):
+            add_embedded(pattern.id, position, "file-bytes")
+        for hit in scan_image_binary_signatures(data, sniffed.format, png_metadata):
+            add_embedded(hit["id"], hit["position"], "structured-image-region")
         if sniffed.format == "png":
+            compressed_hits, png_scan_limited = scan_png_compressed_text(png_metadata, IMAGE_DOCUMENT_POLYGLOT_PATTERNS)
+            if png_scan_limited:
+                add_png_scan_limit_finding()
+            for hit in compressed_hits:
+                add_embedded(hit["pattern"].id, hit["position"], "png-text")
+            inflated = inflated_png_image_data(data)
+            if inflated is not None:
+                for pattern, position in scan_ascii_patterns(inflated["data"], IMAGE_DOCUMENT_POLYGLOT_PATTERNS, 0):
+                    add_embedded(pattern.id, position, "png-image-data")
+                for hit in scan_embedded_binary_signatures(inflated["data"], 0):
+                    add_embedded(hit["id"], hit["position"] + inflated["position"], "png-image-data")
             logical_end = png_logical_end(data)
             if logical_end != -1 and logical_end < len(data):
                 findings.append(make_finding(ERROR["TRAILING_DATA"], "PNG contains data after the IEND chunk", {
                     "position": logical_end,
                     "actual": len(data) - logical_end,
                 }))
+    elif sniffed.format == "png" and png_metadata is not None and png_metadata.get("limited") and policy.scan_active_content:
+        add_png_scan_limit_finding()
     return findings

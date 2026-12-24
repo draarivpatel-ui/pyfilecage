@@ -599,13 +599,21 @@ def validate_file_path(file_path: Any, policy: Any = None) -> ValidationResult:
                 return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file changed while it was being validated", {"actual": "identity-change"})], opened_stat.st_size)
 
         trailing_separator = len(path_value) > 1 and path_value.endswith(os.sep)
-        return _validate_opened_file(
+        result = _validate_opened_file(
             path_value,
             normalized_policy,
             fd,
             opened_stat,
             trailing_separator=trailing_separator,
         )
+        if not _POSIX_NOFOLLOW_DIR_FD_OPEN:
+            # Without descriptor-relative opens a parent directory can be swapped
+            # for a symlink between the first inspection and the open, so the
+            # components are inspected once more after the read.
+            post_component, post_failed = _first_symlink_component(path_value)
+            if post_failed or post_component is not None:
+                return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file path components changed while it was being read", {"actual": "identity-change"})])
+        return result
     except (OSError, ValueError):
         return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file could not be opened or read safely")])
     finally:

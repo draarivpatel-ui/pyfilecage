@@ -178,9 +178,9 @@ class ImageDocumentPolyglotTest(unittest.TestCase):
         self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
 
     def test_xml_declaration_in_jpeg_trailing(self):
+        # real cameras write XML trailers (FujiFilm), so <?xml counts nowhere in a picture
         result = validate(jpeg(4, 4) + ascii_bytes("<?xml version=\"1.0\"?><x/>"), "photo.jpg", "image/jpeg")
-        self.assertFalse(result.allowed)
-        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+        self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"))
 
 
 class JpegStructureAndHonestTrailerTest(unittest.TestCase):
@@ -191,10 +191,12 @@ class JpegStructureAndHonestTrailerTest(unittest.TestCase):
         result = validate(data, "photo.jpg", "image/jpeg")
         self.assertTrue(result.allowed, [item.code for item in result.findings])
 
-    def test_signature_bytes_inside_entropy_data_are_picture_data(self):
+    def test_signature_bytes_inside_entropy_data_are_refused(self):
+        # validated signatures carry enough fixed bits to scan the whole file,
+        # so hiding inside entropy data no longer works
         data = jpeg_with_scan(entropy=b"\x11" + ELF + b"\x22\x33")
         result = validate(data, "photo.jpg", "image/jpeg")
-        self.assertFalse(has_finding(result, "FILECAGE_POLYGLOT"))
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
 
     def test_elf_after_the_real_end_of_image_is_refused(self):
         entropy = b"\x11\x22\xff\x00\x33\xff\xd0\x44\xff\xff"

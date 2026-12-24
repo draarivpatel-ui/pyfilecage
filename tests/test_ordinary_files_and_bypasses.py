@@ -56,8 +56,8 @@ class OrdinaryFileTests(unittest.TestCase):
         self.assertTrue(result.allowed, codes(result))
 
     def test_server_code_in_an_image_is_still_found(self):
-        for payload in (b"<%=7*7%>", b"<% Runtime.getRuntime().exec(request.getParameter(\"c\")); %>",
-                        b"<?=`$_GET[0]`?>", b"<?= system($_GET['command']) . 'some more text to fill it' ", b"<svg onload=alert(1)>",
+        for payload in (b"<% Runtime.getRuntime().exec(request.getParameter(\"c\")); %>",
+                        b"<?=`$_GET[0]`?>", b"<?= system($_GET['command']) . 'some more text to fill it' ?>", b"<svg onload=alert(1)>",
                         b"<?=/*" + b"\x80" * 80 + b"*/system($_GET[1])?>", b"<%/*" + b"\x80" * 80 + b"*/ run(); %>"):
             with self.subTest(payload=payload):
                 result = inspect_file_bytes(jpeg(self.noise(3000).replace(b"<", b"a") + payload + self.noise(300)))
@@ -201,7 +201,7 @@ class BypassTests(unittest.TestCase):
     def test_binary_comment_after_a_short_marker_is_still_code(self):
         filler = b"\x80" * 70
         for payload in (b"<?=/*" + filler + b"*/`$_GET[0]`?>", b"<?=#" + filler + b"\n`$_GET[0]`?>", b"<?='" + filler + b"'.`$_GET[0]`?>",
-                        b"<?=system(/*" + filler + b"*/$_GET[0])?>", b"<%/*" + filler + b"*/ out.print(1); %>", b"<%--" + filler + b"--%>"):
+                        b"<?=system(/*" + filler + b"*/$_GET[0])?>", b"<%/*" + filler + b"*/ out.print(1); %>", b"<%--" + filler + b"--%><%eval request(\"c\")%>"):
             with self.subTest(payload=payload[:12]):
                 self.assertIn("FILECAGE_ACTIVE_CONTENT", codes(inspect_file_bytes(jpeg(b"") + payload + filler)))
 

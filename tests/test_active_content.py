@@ -4,6 +4,7 @@ import unittest
 import zlib
 
 from helpers import (
+    central_only_zip,
     ascii_bytes, bmp, case_methods, compressed_object_stream_pdf, compressed_text_png,
     concat_bytes, gif, jpeg, pdf, png, svg, validate, webp_vp8, zip_bytes, has_finding,
 )
@@ -270,7 +271,9 @@ class PdfTargetedTest(unittest.TestCase):
 
 
 ZIP_LOCAL = zip_bytes([{"name": "META-INF/MANIFEST.MF", "data": "x"}])
-ZIP_END = b"PK\x05\x06" + bytes(18)
+# A bare end record without entries and central directory is not an archive a
+# reader can extract, so the matrix uses a complete small archive instead.
+ZIP_END = central_only_zip(["payload.txt"])
 POLYGLOT_FORMATS = [
     ("PNG", lambda: png(1, 1), "image.png", "image/png"),
     ("JPEG", lambda: jpeg(1, 1), "image.jpg", "image/jpeg"),

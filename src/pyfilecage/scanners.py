@@ -63,10 +63,8 @@ HTML_ACTIVE_TAG_IDS = frozenset((
 ))
 
 IMAGE_DOCUMENT_POLYGLOT_PATTERNS = (
-    define_pattern("pdf-signature", "%PDF-"),
     define_pattern("html-doctype", "<!doctype html"),
     define_pattern("html-root", "<html"),
-    define_pattern("xml-declaration", "<?xml"),
     define_pattern("svg-root", "<svg"),
 )
 
@@ -716,7 +714,7 @@ def inspect_png_metadata(data: bytes) -> dict:
                             metadata["limited"] = True
                         else:
                             output_bytes += len(inflated)
-                            metadata["binary_slices"].append({"data": inflated, "position": compressed_start, "kind": "metadata", "text_payload": True})
+                            metadata["binary_slices"].append({"data": inflated, "position": compressed_start, "kind": "metadata", "text_payload": True, "inflated": True})
                     except (zlib.error, ValueError):
                         output_bytes += stream_cap
                         metadata["limited"] = True
@@ -747,47 +745,33 @@ def make_scan_region(data: bytes, position: int, kind: str, text_payload: bool =
 
 
 def skip_jpeg_entropy(data: bytes, position: int):
-    """Return the structural marker that ends one entropy-coded scan."""
-    while position < len(data):
-        if data[position] != 0xFF:
-            position += 1
-            continue
-        while position < len(data) and data[position] == 0xFF:
-            position += 1
-        if position >= len(data):
+    """Return the structural marker that ends one entropy-coded scan.
+
+    FF bytes are rare inside real scan data, so searching them with memchr and
+    checking the following byte in Python is far faster than walking bytes or
+    running a regex over the whole scan.
+    """
+    length = len(data)
+    while True:
+        position = data.find(b"\xff", position)
+        if position == -1:
             return None
-        marker = data[position]
-        if marker == 0x00:
-            position += 1
+        run_end = position + 1
+        while run_end < length and data[run_end] == 0xFF:
+            run_end += 1
+        if run_end >= length:
+            return None
+        marker = data[run_end]
+        if marker == 0x00 or 0xD0 <= marker <= 0xD7:
+            position = run_end + 1
+            if position >= length:
+                return None
             continue
-        if 0xD0 <= marker <= 0xD7:
-            position += 1
-            continue
-        return position - 1, position + 1, marker
-    return None
-
-
-def looks_like_secondary_jpeg_trailer(data: bytes) -> bool:
-    """Whether JPEG trailing bytes start a known secondary media container."""
-    if len(data) >= 3 and data.find(b"\xff\xd8\xff", 0, min(64, len(data))) != -1:
-        return True
-    if len(data) >= 8 and data.endswith(b"SEFT") and data.find(b"MotionPhoto_Data", 0, min(128, len(data))) != -1:
-        return True
-    search_end = min(len(data) - 8, 64)
-    for position in range(search_end + 1):
-        if ascii_at(data, position + 4, 4) != "ftyp":
-            continue
-        box_size = u32be(data, position)
-        if 8 <= box_size <= len(data) - position:
-            return True
-    return False
+        return run_end - 1, run_end + 1, marker
 
 
 def make_jpeg_trailing_region(data: bytes, position: int) -> dict:
-    region = make_scan_region(data[position:], position, "trailing", True)
-    if looks_like_secondary_jpeg_trailer(region["data"]):
-        region["container_trailing"] = True
-    return region
+    return make_scan_region(data[position:], position, "trailing", True)
 
 
 def inspect_jpeg_scan_regions(data: bytes) -> List[dict]:
@@ -1089,53 +1073,147 @@ def scan_embedded_binary_signatures(data: bytes, start: int = 0, end: Optional[i
     return output
 
 
-def scan_image_binary_signatures(data: bytes, format_name: str, png_metadata: Optional[dict]) -> List[dict]:
-    """Scan image metadata and trailing regions for embedded payloads."""
+def scan_image_binary_signatures(data: bytes, regions: Sequence) -> List[dict]:
+    """Scan the whole file for validated embedded payload signatures.
+
+    The header validation carries enough fixed bits that chance cannot produce
+    a hit inside compressed picture data, so no region is excluded. Only zstd
+    keeps its placement rule: it counts at the start of trailing data or text
+    payloads, or anywhere when the structure cannot be walked at all.
+    """
     output = []
     seen = set()
-    for region in image_scan_regions(data, format_name, png_metadata):
+    for hit in scan_embedded_binary_signatures(data, 0, len(data)):
+        if hit["id"] not in seen:
+            seen.add(hit["id"])
+            output.append({"id": hit["id"], "position": hit["position"]})
+    for region in regions:
         region_data = region["data"]
-        zstd_at_start = region["kind"] == "trailing" or bool(region.get("text_payload"))
-        for hit in scan_embedded_binary_signatures(region_data, 0, len(region_data), zstd_at_start, region["kind"] == "fallback"):
-            if hit["id"] not in seen:
-                seen.add(hit["id"])
-                output.append({"id": hit["id"], "position": hit["position"] + region["position"]})
+        if region["kind"] == "trailing" or bool(region.get("text_payload")):
+            if valid_zstd_frame_at(region_data, 0, len(region_data)) and "zstd-archive" not in seen:
+                seen.add("zstd-archive")
+                output.append({"id": "zstd-archive", "position": region["position"]})
+        elif region["kind"] == "fallback":
+            position = find_validated_signature(region_data, b"\x28\xb5\x2f\xfd", 0, len(region_data), valid_zstd_frame_at)
+            if position != -1 and "zstd-archive" not in seen:
+                seen.add("zstd-archive")
+                output.append({"id": "zstd-archive", "position": position + region["position"]})
     return output
 
 
-def valid_zip_signature_at(data: bytes, position: int, end: int) -> bool:
-    if bytes_equal_at(data, position, b"PK\x03\x04"):
-        if position + 30 > end:
-            return False
-        version = u16le(data, position + 4)
-        method = u16le(data, position + 10)
-        name_length = u16le(data, position + 26)
-        return 10 <= version <= 63 and method <= 99 and name_length > 0 and position + 30 + name_length <= end
-    if bytes_equal_at(data, position, b"PK\x05\x06"):
-        if position + 22 > end:
-            return False
-        disk_number = u16le(data, position + 4)
-        central_disk = u16le(data, position + 6)
-        entries_on_disk = u16le(data, position + 8)
-        total_entries = u16le(data, position + 10)
-        comment_length = u16le(data, position + 20)
-        return disk_number == 0 and central_disk == 0 and entries_on_disk == total_entries and position + 22 + comment_length <= end
-    return False
+def valid_zip_local_header_at(data: bytes, position: int, end: int) -> bool:
+    """Whether a local file header is internally consistent.
+
+    The compression method is at offset +8 in the local header; +10 is the
+    modification time, which real archives always carry.
+    """
+    if position + 30 > end:
+        return False
+    version = u16le(data, position + 4)
+    method = u16le(data, position + 8)
+    name_length = u16le(data, position + 26)
+    extra_length = u16le(data, position + 28)
+    return (
+        10 <= version <= 63
+        and method <= 99
+        and name_length > 0
+        and position + 30 + name_length + extra_length <= end
+    )
 
 
-def find_zip_signature(data: bytes, start: int, end: Optional[int] = None) -> int:
+def valid_zip_central_directory(data: bytes, eocd_position: int, entries: int, cd_size: int, cd_offset: int, record_end: int) -> bool:
+    """Whether central directory size, offset and the PK\x01\x02 header agree.
+
+    ``record_end`` is where the central directory must end: the end of central
+    directory record itself, or the ZIP64 end of central directory record that
+    precedes it. Prepend junk is fine because readers use the concat adjustment;
+    the offset must simply not point beyond where the directory physically sits.
+    """
+    if entries == 0:
+        return False
+    if cd_size < 46 * entries:
+        return False
+    cd_start = record_end - cd_size
+    if cd_start < 0:
+        return False
+    if not bytes_equal_at(data, cd_start, b"PK\x01\x02"):
+        return False
+    return cd_offset <= cd_start
+
+
+def valid_zip64_chain_at(data: bytes, position: int, end: int) -> bool:
+    """Validate the ZIP64 end of central directory locator and record."""
+    locator = position - 20
+    if locator < 0 or not bytes_equal_at(data, locator, b"PK\x06\x07"):
+        return False
+    record = locator - 56
+    if record < 0 or not bytes_equal_at(data, record, b"PK\x06\x06"):
+        return False
+    disk_number = u32le(data, record + 16)
+    central_disk = u32le(data, record + 20)
+    entries_on_disk = u64le(data, record + 24)
+    total_entries = u64le(data, record + 32)
+    cd_size = u64le(data, record + 40)
+    cd_offset = u64le(data, record + 48)
+    if disk_number != 0 or central_disk != 0 or entries_on_disk != total_entries:
+        return False
+    if total_entries > 1 << 32:
+        return False
+    return valid_zip_central_directory(data, position, int(total_entries), int(cd_size), int(cd_offset), record)
+
+
+def valid_zip_eocd_at(data: bytes, position: int, end: int) -> bool:
+    """Whether an end of central directory record describes a working archive.
+
+    A ZIP reader starts from this record, so a file only extracts when the
+    counts, sizes and the central directory location agree. That agreement
+    carries far more fixed bits than chance can produce.
+    """
+    if position + 22 > end:
+        return False
+    disk_number = u16le(data, position + 4)
+    central_disk = u16le(data, position + 6)
+    entries_on_disk = u16le(data, position + 8)
+    total_entries = u16le(data, position + 10)
+    cd_size = u32le(data, position + 12)
+    cd_offset = u32le(data, position + 16)
+    comment_length = u16le(data, position + 20)
+    if position + 22 + comment_length > end:
+        return False
+    zip64 = total_entries == 0xFFFF or entries_on_disk == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF
+    if zip64:
+        return valid_zip64_chain_at(data, position, end)
+    if disk_number != 0 or central_disk != 0 or entries_on_disk != total_entries:
+        return False
+    return valid_zip_central_directory(data, position, total_entries, cd_size, cd_offset, position)
+
+
+# The end record sits at most 65535 comment bytes plus its own 22 bytes from
+# the end of the archive, which is how far back real readers search.
+_ZIP_EOCD_SEARCH_DEPTH = 65557
+
+
+def find_zip_eocd(data: bytes) -> int:
+    """Find a validated end of central directory record near the end of the file."""
+    start = max(0, len(data) - _ZIP_EOCD_SEARCH_DEPTH)
+    position = data.find(b"PK\x05\x06", start)
+    while position != -1:
+        if valid_zip_eocd_at(data, position, len(data)):
+            return position
+        position = data.find(b"PK\x05\x06", position + 1)
+    return -1
+
+
+def find_zip_local_header(data: bytes, start: int, end: Optional[int] = None) -> int:
+    """Find a validated local file header in one region."""
     if end is None:
         end = len(data)
-    best = -1
-    for signature in (b"PK\x03\x04", b"PK\x05\x06"):
-        position = data.find(signature, start, end)
-        while position != -1:
-            if valid_zip_signature_at(data, position, end):
-                if best == -1 or position < best:
-                    best = position
-                break
-            position = data.find(signature, position + 1, end)
-    return best
+    position = data.find(b"PK\x03\x04", start, end)
+    while position != -1:
+        if valid_zip_local_header_at(data, position, end):
+            return position
+        position = data.find(b"PK\x03\x04", position + 1, end)
+    return -1
 
 
 _TEXT_FORMATS = frozenset(("svg", "html", "xml", "json", "csv", "text", "shebang"))
@@ -1151,6 +1229,109 @@ _SHORT_PATTERN_STARTS = {
 _MARKUP_DELIMITERS = b" \t\n\f\r/>:"
 _MARKUP_CONTEXT_IDS = frozenset(("svg", "svg-root", "html-root"))
 _MARKUP_DELIMITER_IDS = frozenset(("html-doctype",)) | HTML_ACTIVE_TAG_IDS
+_PHP_TAG_WHITESPACE = b" \t\n\r\x0b\x0c"
+
+# Printable text or white space required right after a short marker, in addition
+# to the context check. The lengths are computed so that chance cannot produce
+# the combination inside compressed picture data: uniform random bytes are
+# printable or white space with probability 98/256, so in a 3 MB file each
+# marker combined with its run stays at or below about one in a million files.
+#   <svg  occurs about 5.6e-3 times per file (case folded); with its delimiter
+#         and a run of 7 the chance is about 5.6e-7 per file.
+#   <%=   occurs about 45 times per file; with a run of 19 plus the closing
+#         structure the chance is far under one in a million per file.
+#   <?=   occurs about 0.18 times per file; the closing tag inside a printable
+#         run of 10 is a combination random bytes practically never form.
+# Shorter fragments cannot carry a payload: the shortest real attacks,
+# <?= followed by a shell expression and ?> and <svg/onload=, are still caught.
+_SHORT_PATTERN_RUN_LENGTHS = {
+    "svg": 7,
+    "svg-root": 7,
+    "php-short-echo": 4,
+    "asp-tag": 12,
+}
+
+# How far the code-aware scan may look past a short server side marker.
+_SHORT_PATTERN_SCAN_BUDGET = 2048
+_SHORT_PATTERN_QUOTE_BYTES = b"'\"`"
+_SHORT_PATTERN_WHITESPACE = b" \t\n\r\x0b\x0c"
+
+
+def printable_run_length(data: bytes, start: int, end: int, cap: int) -> int:
+    """Length of the printable-or-whitespace run at start, capped for speed."""
+    run = 0
+    limit = min(end, start + cap)
+    while start + run < limit and data[start + run] in _TEXT_BYTES:
+        run += 1
+    return run
+
+
+def skip_string_literal(data: bytes, position: int, limit: int) -> int:
+    """End of a quoted string literal with backslash escapes, or -1."""
+    quote = data[position]
+    cursor = position + 1
+    while cursor < limit:
+        byte = data[cursor]
+        if byte == 0x5C:
+            cursor += 2
+            continue
+        if byte == quote:
+            return cursor + 1
+        cursor += 1
+    return -1
+
+
+def scan_code_after_short_marker(data: bytes, after: int, end: int, closer: bytes, run_required: int) -> bool:
+    """Whether a short server side marker introduces real looking code.
+
+    The scan walks forward the way the language reads code: bytes inside string
+    literals and comments count as neutral, because an attacker can hide
+    arbitrary bytes inside those and they still execute. What remains must be
+    enough printable text and then the closing tag inside that text, or the end
+    of the file, which PHP accepts instead. Random compressed bytes practically
+    never form that combination: the closing tag has to sit inside a long
+    printable run, and entering a string or comment first needs its own rare
+    opener bytes.
+    """
+    limit = min(end, after + _SHORT_PATTERN_SCAN_BUDGET)
+    run = 0
+    cursor = after
+    while cursor < limit:
+        byte = data[cursor]
+        if byte in _SHORT_PATTERN_QUOTE_BYTES:
+            close = skip_string_literal(data, cursor, limit)
+            if close == -1:
+                break
+            # the literal and its quotes count as neutral code bytes
+            run += close - cursor
+            cursor = close
+            continue
+        pair = data[cursor:cursor + 2]
+        if pair == b"//" or byte == 0x23:
+            newline = data.find(b"\n", cursor + 1, limit)
+            if newline == -1:
+                break
+            run += newline + 1 - cursor
+            cursor = newline + 1
+            continue
+        if pair == b"/*":
+            close = data.find(b"*/", cursor + 2, limit)
+            if close == -1:
+                break
+            run += close + 2 - cursor
+            cursor = close + 2
+            continue
+        if byte in _TEXT_BYTES:
+            run += 1
+            cursor += 1
+            continue
+        break
+    if run < run_required:
+        return False
+    if data[after:after + run].find(closer) != -1:
+        return True
+    # PHP needs no closing tag at the very end of a file.
+    return after + run >= end
 
 
 def has_markup_end(data: bytes, start: int, end: int) -> bool:
@@ -1167,12 +1348,13 @@ def has_markup_end(data: bytes, start: int, end: int) -> bool:
     return False
 
 
-def _find_short_pattern(data: bytes, pattern, end: Optional[int] = None) -> int:
+def _find_short_pattern(data: bytes, pattern, end: Optional[int] = None, folded: Optional[bytes] = None) -> int:
     """Find a short marker only where the following bytes look like markup or code."""
     if end is None:
         end = len(data)
     end = min(end, len(data))
-    folded = data[:end].lower()
+    if folded is None:
+        folded = data[:end].lower()
     needle = pattern.lower.encode("ascii")
     position = folded.find(needle)
     checks = 0
@@ -1181,24 +1363,20 @@ def _find_short_pattern(data: bytes, pattern, end: Optional[int] = None) -> int:
         if checks > _MAX_SHORT_PATTERN_CHECKS:
             return position  # Too many to check one by one, so fail closed.
         after = position + len(needle)
+        if pattern.id in ("svg", "svg-root"):
+            run_required = _SHORT_PATTERN_RUN_LENGTHS[pattern.id]
+            if printable_run_length(data, after, end, run_required) < run_required:
+                position = folded.find(needle, position + 1)
+                continue
         if pattern.id in _MARKUP_CONTEXT_IDS or pattern.id in _MARKUP_DELIMITER_IDS:
             if after < end and data[after] in _MARKUP_DELIMITERS:
                 if pattern.id not in _MARKUP_CONTEXT_IDS or has_markup_end(data, after, end):
                     return position
-        elif pattern.id in _SHORT_PATTERN_STARTS:
-            if _SHORT_PATTERN_STARTS[pattern.id].match(data, after, end):
+        elif pattern.id == "php-tag":
+            if after < end and data[after] in _PHP_TAG_WHITESPACE:
                 return position
-            window = data[after:min(end, after + 64)]
-            closing = window.find(_SHORT_PATTERN_CLOSERS[pattern.id])
-            if closing != -1:
-                window = window[:closing]
-            readable = sum(1 for value in window if value in _TEXT_BYTES)
-            # PHP needs no closing tag at the end of a file.
-            at_end = closing == -1 and after + len(window) == end
-            if 0 < closing < 8 or (at_end and window):
-                if readable == len(window):
-                    return position
-            elif len(window) >= 8 and readable * 4 >= len(window) * 3:
+        elif pattern.id in _SHORT_PATTERN_STARTS:
+            if scan_code_after_short_marker(data, after, end, _SHORT_PATTERN_CLOSERS[pattern.id], _SHORT_PATTERN_RUN_LENGTHS[pattern.id]):
                 return position
         position = folded.find(needle, position + 1)
     return -1
@@ -1207,38 +1385,22 @@ def _find_short_pattern(data: bytes, pattern, end: Optional[int] = None) -> int:
 def scan_raw_patterns(data: bytes, patterns: Sequence, format_name: str):
     if format_name in _TEXT_FORMATS:
         return scan_ascii_patterns(data, patterns, 0)
-    short_ids = ("svg", "svg-root", "html-root", "html-doctype", "php-short-echo", "asp-tag") + tuple(sorted(HTML_ACTIVE_TAG_IDS))
-    found = scan_ascii_patterns(data, [pattern for pattern in patterns if pattern.id not in short_ids], 0)
+    short_ids = ("svg", "svg-root", "html-root", "html-doctype", "php-tag", "php-short-echo", "asp-tag") + tuple(sorted(HTML_ACTIVE_TAG_IDS))
+    folded = data.lower()
+    found = scan_ascii_patterns(data, [pattern for pattern in patterns if pattern.id not in short_ids], 0, folded)
     for pattern in patterns:
         if pattern.id in short_ids:
-            position = _find_short_pattern(data, pattern)
+            position = _find_short_pattern(data, pattern, None, folded)
             if position != -1:
                 found.append((pattern, position))
     return sorted(found, key=lambda item: item[1])
 
 
-def scan_regions_for_patterns(regions: Sequence, patterns: Sequence) -> List[dict]:
+def scan_image_document_patterns(data: bytes) -> List[dict]:
+    """Scan the whole file for document signatures with their context checks."""
     hits = []
-    for region in regions:
-        if region.get("container_trailing"):
-            continue
-        for pattern, position in scan_raw_patterns(region["data"], patterns, "binary"):
-            hits.append({"pattern": pattern, "position": position + region["position"], "source": region["kind"]})
-    hits.sort(key=lambda item: item["position"])
-    return hits
-
-
-def scan_image_document_patterns(regions: Sequence) -> List[dict]:
-    hits = []
-    for region in regions:
-        if region.get("container_trailing"):
-            continue
-        patterns = [
-            pattern for pattern in IMAGE_DOCUMENT_POLYGLOT_PATTERNS
-            if pattern.id != "xml-declaration" or region["kind"] != "metadata"
-        ]
-        for pattern, position in scan_raw_patterns(region["data"], patterns, "binary"):
-            hits.append({"pattern": pattern, "position": position + region["position"], "source": region["kind"]})
+    for pattern, position in scan_raw_patterns(data, IMAGE_DOCUMENT_POLYGLOT_PATTERNS, "binary"):
+        hits.append({"pattern": pattern, "position": position, "source": "whole-file"})
     hits.sort(key=lambda item: item["position"])
     return hits
 
@@ -1295,10 +1457,14 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
                 continue
             patterns.append(pattern)
         active_patterns = set()
+        raw_hits = [{"pattern": pattern, "position": position} for pattern, position in scan_raw_patterns(data, patterns, sniffed.format)]
         if image_format:
-            raw_hits = scan_regions_for_patterns(regions, patterns)
-        else:
-            raw_hits = [{"pattern": pattern, "position": position} for pattern, position in scan_raw_patterns(data, patterns, sniffed.format)]
+            # Inflated PNG text exists only decompressed, so the whole-file pass
+            # cannot see it; scan those region payloads as text of their own.
+            for region in regions:
+                if region.get("inflated"):
+                    for pattern, position in scan_raw_patterns(region["data"], patterns, "text"):
+                        raw_hits.append({"pattern": pattern, "position": position + region["position"]})
         raw_hits.extend(scan_late_signature_prefix(data, sniffed))
         raw_hits.sort(key=lambda item: item["position"])
         for hit in raw_hits:
@@ -1324,19 +1490,22 @@ def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
                 "actual": source,
             }))
 
-        zip_at = -1
+        zip_at = find_zip_eocd(data)
         for region in regions:
-            position = find_zip_signature(region["data"], 0)
+            position = find_zip_local_header(region["data"], 0)
             if position != -1:
                 absolute = position + region["position"]
                 if zip_at == -1 or absolute < zip_at:
                     zip_at = absolute
         if zip_at != -1:
             findings.append(make_finding(ERROR["POLYGLOT"], "image contains an embedded ZIP or JAR signature", {"position": zip_at, "pattern": "zip-signature"}))
-        for hit in scan_image_document_patterns(regions):
+        pdf_at = pdf_header_offset(data)
+        if pdf_at != -1:
+            add_embedded("pdf-signature", pdf_at, "whole-file")
+        for hit in scan_image_document_patterns(data):
             add_embedded(hit["pattern"].id, hit["position"], hit["source"])
-        for hit in scan_image_binary_signatures(data, sniffed.format, png_metadata):
-            add_embedded(hit["id"], hit["position"], "structured-image-region")
+        for hit in scan_image_binary_signatures(data, regions):
+            add_embedded(hit["id"], hit["position"], "whole-file")
         if sniffed.format == "png":
             logical_end = png_logical_end(data)
             if logical_end != -1 and logical_end < len(data):

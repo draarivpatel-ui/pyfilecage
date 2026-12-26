@@ -217,6 +217,28 @@ class TiffDimensionsTest(unittest.TestCase):
                 self.assertEqual((size.format, size.width, size.height, size.pixels),
                                  ("tiff", width, 19, width * 19))
 
+    def test_odd_directory_offset_after_pixel_data(self):
+        data = tiff(3, 1)
+        shifted = data[:4] + (11).to_bytes(4, "little") + b"abc" + data[8:]
+        self.assertEqual(inspect_image_dimensions(shifted), inspect_image_dimensions(data))
+
+    def test_tile_dimensions_contribute_to_limits(self):
+        for order, kind in (("<", 3), (">", 4)):
+            data = tiff(1, 1, order=order, kind=kind, tile=(256, 256))
+            self.assertTrue(validate(data, "scan.tif", "image/tiff").allowed)
+            result = validate(data, "scan.tif", "image/tiff", {"max_pixels": 65535})
+            self.assertTrue(has_finding(result, "FILECAGE_MAX_PIXELS"))
+            page = tiff(512, 300, order=order, kind=kind, tile=(32, 32))
+            self.assertEqual(inspect_image_dimensions(page).pixels, 512 * 300)
+
+    def test_tile_tags_do_not_replace_image_dimensions(self):
+        data = tiff(tile=(16, 16))
+        only_tiles = data[:8] + b"\x02\x00" + data[34:]
+        missing_tile_length = data[:8] + b"\x03\x00" + data[10:46] + data[-4:]
+        self.assertIsNone(inspect_image_dimensions(only_tiles))
+        self.assertIsNone(inspect_image_dimensions(missing_tile_length))
+        self.assertIsNone(inspect_image_dimensions(tiff(tile=(0, 16))))
+
     def test_all_directories_contribute_to_limits(self):
         data = tiff(3, 9, next_ifd=38) + tiff(10, 4)[8:]
         size = inspect_image_dimensions(data)

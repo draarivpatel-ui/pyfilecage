@@ -304,10 +304,12 @@ SOF14, and SOF15. No image decoder is invoked.
 
 For classic TIFF in either byte order, the parser reads up to 64 directories
 and 4096 entries in total along the main directory chain. Each directory must
-provide one width and one height as single SHORT or LONG values. Overlapping,
-cyclic, incomplete, or over-limit chains return `None`. The largest width and
-largest height across pages determine the pixel count, even if they occur on
-different pages. The parser does not follow SubIFDs or support BigTIFF.
+provide one width and one height as single SHORT or LONG values. When present,
+tile width and height must also form a valid pair. Directories can start at
+odd byte offsets. Overlapping, cyclic, incomplete, or over-limit chains return
+`None`. The largest width and largest height across pages and tiles determine
+the pixel count, even if they occur on different pages. The parser does not
+follow SubIFDs or support BigTIFF.
 
 ### `validate_upload(input_value, policy=None)`
 

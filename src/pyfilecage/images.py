@@ -199,7 +199,8 @@ def parse_tiff_dimensions(data: bytes) -> Optional[ImageDimensions]:
     remaining_entries = 4096
     width = height = 0
     for _ in range(64):
-        if offset < 8 or offset % 2 or offset + 2 > len(data):
+        # Some writers place the directory immediately after odd-length pixel data.
+        if offset < 8 or offset + 2 > len(data):
             return None
         count = read16(data, offset)
         if count < 2 or count > remaining_entries:
@@ -216,7 +217,7 @@ def parse_tiff_dimensions(data: bytes) -> Optional[ImageDimensions]:
         values = {}
         for entry in range(offset + 2, next_pointer, 12):
             tag = read16(data, entry)
-            if tag not in (256, 257):  # ImageWidth and ImageLength
+            if tag not in (256, 257, 322, 323):  # ImageWidth/Length, TileWidth/Length
                 continue
             kind = read16(data, entry + 2)
             if tag in values or kind not in (3, 4) or read32(data, entry + 4) != 1:
@@ -227,10 +228,11 @@ def parse_tiff_dimensions(data: bytes) -> Optional[ImageDimensions]:
                 return None
             values[tag] = value
 
-        if len(values) != 2:
+        if 256 not in values or 257 not in values or (322 in values) != (323 in values):
             return None
-        width = max(width, values[256])
-        height = max(height, values[257])
+        # A decoder may allocate a full tile even when the image is smaller.
+        width = max(width, values[256], values.get(322, 0))
+        height = max(height, values[257], values.get(323, 0))
         offset = read32(data, next_pointer)
         if offset == 0:
             return _make_dimensions("tiff", width, height)

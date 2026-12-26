@@ -1255,7 +1255,6 @@ _SHORT_PATTERN_RUN_LENGTHS = {
 # How far the code-aware scan may look past a short server side marker.
 _SHORT_PATTERN_SCAN_BUDGET = 2048
 _SHORT_PATTERN_QUOTE_BYTES = b"'\"`"
-_SHORT_PATTERN_WHITESPACE = b" \t\n\r\x0b\x0c"
 
 
 def printable_run_length(data: bytes, start: int, end: int, cap: int) -> int:

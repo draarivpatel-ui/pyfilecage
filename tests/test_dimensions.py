@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from helpers import case_methods, bmp, gif, has_finding, jpeg, png, validate, webp_vp8, webp_vp8l, webp_vp8x
+from helpers import case_methods, bmp, gif, has_finding, jpeg, png, tiff, validate, webp_vp8, webp_vp8l, webp_vp8x
 from pyfilecage import inspect_image_dimensions
 
 DIMENSION_SETS = [
@@ -206,6 +206,61 @@ class DimensionLimitTest(unittest.TestCase):
         result = validate(png(5001, 5001), "image.png", "image/png")
         self.assertTrue(has_finding(result, "FILECAGE_MAX_PIXELS"))
         self.assertFalse(result.allowed)
+
+
+class TiffDimensionsTest(unittest.TestCase):
+    def test_both_byte_orders_and_field_types(self):
+        for order in ("<", ">"):
+            for kind, width in ((3, 321), (4, 70001)):
+                data = tiff(width, 19, order=order, kind=kind)
+                size = inspect_image_dimensions(data)
+                self.assertEqual((size.format, size.width, size.height, size.pixels),
+                                 ("tiff", width, 19, width * 19))
+
+    def test_all_directories_contribute_to_limits(self):
+        data = tiff(3, 9, next_ifd=38) + tiff(10, 4)[8:]
+        size = inspect_image_dimensions(data)
+        self.assertEqual((size.width, size.height, size.pixels), (10, 9, 90))
+        result = validate(data, "scan.tif", "image/tiff", {"max_pixels": 89})
+        self.assertTrue(has_finding(result, "FILECAGE_MAX_PIXELS"))
+
+    def test_rejects_every_truncated_prefix(self):
+        data = tiff(12, 34)
+        for end in range(len(data)):
+            self.assertIsNone(inspect_image_dimensions(data[:end]), end)
+
+    def test_bad_directory_offsets_and_cycles(self):
+        for offset in (2, 8, 10, 36, 39, 0xffffffff):
+            self.assertIsNone(inspect_image_dimensions(tiff(next_ifd=offset)), offset)
+        cycle = tiff(next_ifd=38) + tiff(next_ifd=8)[8:]
+        self.assertIsNone(inspect_image_dimensions(cycle))
+
+    def test_directory_and_entry_limits(self):
+        first = tiff()
+        self.assertIsNone(inspect_image_dimensions(first[:8] + b"\xff\xff" + first[10:]))
+        pages = [tiff(next_ifd=8 + 30 * (i + 1))[8:] for i in range(64)]
+        at_limit = first[:8] + b"".join(pages[:63]) + first[8:]
+        self.assertEqual(inspect_image_dimensions(at_limit).pixels, 1)
+        chain = first[:8] + b"".join(pages) + first[8:]
+        self.assertIsNone(inspect_image_dimensions(chain))
+
+    def test_non_monotonic_disjoint_directories_are_valid(self):
+        # The first directory is stored after the one it points to.
+        first = tiff(3, 7, next_ifd=8)
+        data = first[:4] + (38).to_bytes(4, "little") + tiff(9, 1)[8:] + first[8:]
+        size = inspect_image_dimensions(data)
+        self.assertEqual((size.width, size.height), (9, 7))
+
+    def test_invalid_dimensions(self):
+        data = tiff()
+        for bad in (
+            tiff(width=0), tiff(height=0), tiff(width=0x80000000, kind=4),
+            data[:12] + b"\x05\x00" + data[14:],  # unsupported field type
+            data[:14] + b"\x02" + data[15:],  # two widths in one field
+            data[:22] + data[10:22] + data[34:],  # duplicate width
+            data[:22] + b"\x02\x01" + data[24:],  # no height
+        ):
+            self.assertIsNone(inspect_image_dimensions(bad))
 
 
 if __name__ == "__main__":

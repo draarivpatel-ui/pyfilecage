@@ -50,7 +50,7 @@ file is harmless in every possible viewer.
 | SVG script execution, event handlers, active hrefs, animated href assignment, `foreignObject`, embedded HTML frames and objects, remote resource references, stylesheet processing instructions, and CSS network access | CWE-79 | SVG is blocked by default. Explicit opt-in still requires the XML-aware active-content scan to pass. |
 | SVG XML external entities and entity declarations | CWE-611 | DOCTYPE and ENTITY declarations reject the upload. |
 | PDF JavaScript, launch actions, automatic actions, singular or plural embedded-file names, and URI actions | CWE-434 | PDF headers are accepted at the specification-permitted offset within the first 1024 bytes. PDF names are decoded, including hex-escaped names such as `/J#61vaScript`. Bounded Flate stream scanning does not trust fixed-size dictionary windows and cannot be skipped by decoy uses of the word `stream`. |
-| PNG, JPEG, GIF, WebP, and BMP pixel floods and decompression bombs | CWE-400 | Width, height, and total pixels are read from binary headers and capped before any image decoder is invoked. Defaults are 10000 x 10000 and 25,000,000 pixels. |
+| PNG, JPEG, GIF, WebP, BMP, and classic TIFF pixel floods and decompression bombs | CWE-400 | Width, height, and total pixels are read from binary headers and capped before any image decoder is invoked. Defaults are 10000 x 10000 and 25,000,000 pixels. |
 | Malformed JPEG marker loops and truncated image headers | CWE-400 | The marker walker is iterative, bounded, monotonic, and rejects impossible lengths. |
 | Unknown binary content | CWE-434 | Strict UTF-8 and magic-byte detection fail closed unless unknown types are explicitly enabled. |
 | FIFOs, devices, sockets, directories, symlinks, executable-mode files, and oversized paths | CWE-59, CWE-400, CWE-434 | Path validation canonicalizes the root-owned macOS `/var` and `/tmp` compatibility aliases, rejects final and intermediate symlinks, uses descriptor-relative component opens with `O_NOFOLLOW` where POSIX supports them, fail-closed component inspection, regular-file checks, conditional `O_NONBLOCK`, descriptor `os.fstat`, POSIX executable-mode rejection, size checks before reading, and a post-read stability check. |
@@ -259,7 +259,7 @@ allowlist when either the verified MIME type or a compatible extension matches.
 | `allow_pdf_uri` | `False` | Do not treat a PDF `/URI` name as a finding. Other PDF actions remain blocked. |
 | `scan_active_content` | `True` | Scan for active markup, server-side tags, PDF actions, and SVG active content. |
 | `scan_polyglots` | `True` | Scan raster images for ZIP, document, executable, and container signatures and trailing PNG data. |
-| `enforce_image_dimensions` | `True` | Require parseable PNG, JPEG, GIF, WebP, or BMP dimensions and enforce caps. |
+| `enforce_image_dimensions` | `True` | Require parseable PNG, JPEG, GIF, WebP, BMP, or classic TIFF dimensions and enforce caps. |
 | `canonicalize_extension` | `True` | Make the returned storage filename end in the canonical verified extension. |
 | `filename_action` | `reject` | `reject` treats hostile filename properties as errors. `sanitize` downgrades neutralized filename findings to warnings. |
 
@@ -296,11 +296,18 @@ plain text, and a `.txt` name for CSV and JSON text. Leading XML processing inst
 ### `inspect_image_dimensions(data)`
 
 Returns `ImageDimensions(format, width, height, pixels)` for PNG, JPEG, GIF,
-WebP, and BMP, or `None` when the relevant binary header is malformed or
+WebP, BMP, and classic TIFF, or `None` when the relevant binary header is malformed or
 unsupported. The largest size counts when a PNG, JPEG or GIF states more than
 one, such as the screen and the frames of a GIF. JPEG uses an iterative marker
 walk for SOF0, SOF1, SOF2, SOF3, SOF5, SOF6, SOF7, SOF9, SOF10, SOF11, SOF13,
 SOF14, and SOF15. No image decoder is invoked.
+
+For classic TIFF in either byte order, the parser reads up to 64 directories
+and 4096 entries in total along the main directory chain. Each directory must
+provide one width and one height as single SHORT or LONG values. Overlapping,
+cyclic, incomplete, or over-limit chains return `None`. The largest width and
+largest height across pages determine the pixel count, even if they occur on
+different pages. The parser does not follow SubIFDs or support BigTIFF.
 
 ### `validate_upload(input_value, policy=None)`
 

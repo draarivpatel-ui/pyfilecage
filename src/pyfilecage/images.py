@@ -185,8 +185,60 @@ def parse_bmp_dimensions(data: bytes) -> Optional[ImageDimensions]:
     return None
 
 
+def parse_tiff_dimensions(data: bytes) -> Optional[ImageDimensions]:
+    """Walk the main classic TIFF directory chain without reading image data."""
+    if data[:4] == b"II*\x00":
+        read16, read32 = u16le, u32le
+    elif data[:4] == b"MM\x00*":
+        read16, read32 = u16be, u32be
+    else:
+        return None
+
+    offset = read32(data, 4)
+    directories = []
+    remaining_entries = 4096
+    width = height = 0
+    for _ in range(64):
+        if offset < 8 or offset % 2 or offset + 2 > len(data):
+            return None
+        count = read16(data, offset)
+        if count < 2 or count > remaining_entries:
+            return None
+        remaining_entries -= count
+
+        # Include the count and next-directory pointer in the occupied range.
+        next_pointer = offset + 2 + 12 * count
+        end = next_pointer + 4
+        if end > len(data) or any(offset < stop and start < end for start, stop in directories):
+            return None
+        directories.append((offset, end))
+
+        values = {}
+        for entry in range(offset + 2, next_pointer, 12):
+            tag = read16(data, entry)
+            if tag not in (256, 257):  # ImageWidth and ImageLength
+                continue
+            kind = read16(data, entry + 2)
+            if tag in values or kind not in (3, 4) or read32(data, entry + 4) != 1:
+                return None
+            # A single SHORT or LONG fits inline in the four-byte value field.
+            value = read16(data, entry + 8) if kind == 3 else read32(data, entry + 8)
+            if value <= 0 or value > _INT32_MAX:
+                return None
+            values[tag] = value
+
+        if len(values) != 2:
+            return None
+        width = max(width, values[256])
+        height = max(height, values[257])
+        offset = read32(data, next_pointer)
+        if offset == 0:
+            return _make_dimensions("tiff", width, height)
+    return None
+
+
 def inspect_image_dimensions(input_bytes) -> Optional[ImageDimensions]:
-    """Return width, height and pixels for PNG, JPEG, GIF, WebP, or BMP.
+    """Return width, height and pixels for PNG, JPEG, GIF, WebP, BMP, or classic TIFF.
 
     The function reads only bounded binary headers. It never invokes Pillow,
     libmagic, a codec, or a decoder.
@@ -198,4 +250,5 @@ def inspect_image_dimensions(input_bytes) -> Optional[ImageDimensions]:
         or parse_gif_dimensions(data)
         or parse_webp_dimensions(data)
         or parse_bmp_dimensions(data)
+        or parse_tiff_dimensions(data)
     )

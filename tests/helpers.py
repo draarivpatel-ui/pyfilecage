@@ -42,6 +42,16 @@ def u64le_bytes(value):
     return struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF)
 
 
+def tiff(width=1, height=1, *, order="<", kind=3, next_ifd=0):
+    def field(tag, value):
+        inline = struct.pack(order + ("Hxx" if kind == 3 else "I"), value)
+        return struct.pack(order + "HHI", tag, kind, 1) + inline
+
+    magic = b"II" if order == "<" else b"MM"
+    return (magic + struct.pack(order + "HIH", 42, 8, 2) + field(256, width)
+            + field(257, height) + struct.pack(order + "I", next_ifd))
+
+
 def png(width=1, height=1, *, no_ihdr=False, idat=True, iend=True, trailing=b""):
     out = bytearray(b"\x89PNG\r\n\x1a\n")
     if no_ihdr:

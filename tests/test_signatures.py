@@ -112,6 +112,14 @@ class SignatureMatrixTest(unittest.TestCase):
 
 
 class TiffSignatureTest(unittest.TestCase):
+    def test_tiff_uses_the_image_polyglot_policy(self):
+        image = tiff(9, 9)
+        self.assertTrue(validate(image, "scan.tiff", "image/tiff").allowed)
+        archive = zip_bytes([{"name": "note.txt", "data": "test"}])
+        result = validate(image + archive, "scan.tiff", "image/tiff")
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+        self.assertFalse(result.allowed)
+
     def test_recognized_signature_does_not_imply_readable_dimensions(self):
         for order in ("<", ">"):
             data = tiff(12, 34, order=order)

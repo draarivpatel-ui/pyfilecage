@@ -1437,7 +1437,7 @@ def scan_late_signature_prefix(data: bytes, sniffed) -> List[dict]:
 
 def scan_active_and_polyglot(data: bytes, sniffed, policy) -> List[Finding]:
     findings: List[Finding] = []
-    image_format = sniffed.format in ("png", "jpeg", "gif", "webp", "bmp")
+    image_format = sniffed.format in ("png", "jpeg", "gif", "webp", "bmp", "tiff")
     png_metadata = None
     png_scan_limit_reported = False
 

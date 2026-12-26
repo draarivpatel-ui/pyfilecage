@@ -15,6 +15,7 @@ from helpers import (
     jpeg,
     png,
     tar,
+    tiff,
     validate,
     webp_vp8,
     zip_bytes,
@@ -108,6 +109,26 @@ def _signature_body(self, label, data, mime, ext, kind, format_name, executable)
 @case_methods("signature", SIGNATURE_CASES, _signature_body)
 class SignatureMatrixTest(unittest.TestCase):
     pass
+
+
+class TiffSignatureTest(unittest.TestCase):
+    def test_tiff_uses_the_image_polyglot_policy(self):
+        image = tiff(9, 9)
+        self.assertTrue(validate(image, "scan.tiff", "image/tiff").allowed)
+        archive = zip_bytes([{"name": "note.txt", "data": "test"}])
+        result = validate(image + archive, "scan.tiff", "image/tiff")
+        self.assertTrue(has_finding(result, "FILECAGE_POLYGLOT"))
+        self.assertFalse(result.allowed)
+
+    def test_recognized_signature_does_not_imply_readable_dimensions(self):
+        for order in ("<", ">"):
+            data = tiff(12, 34, order=order)
+            good = validate(data, "scan.tiff", "image/tiff")
+            self.assertTrue(good.allowed, good.findings)
+            bad = validate(data[:-1], "scan.tiff", "image/tiff")
+            self.assertEqual(sniff_file_type(data[:-1]).format, "tiff")
+            self.assertTrue(has_finding(bad, "FILECAGE_DIMENSIONS_UNREADABLE"))
+            self.assertFalse(bad.allowed)
 
 
 class PdfAndZipStructureTest(unittest.TestCase):

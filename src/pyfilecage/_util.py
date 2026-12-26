@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Optional, Sequence
 
 from .errors import invalid_input
 
@@ -67,16 +67,6 @@ def u64le(data: bytes, offset: int) -> int:
     for index in range(8):
         value |= data[offset + index] << (index * 8)
     return value
-
-
-def ascii_lower_byte(value: int) -> int:
-    return value + 32 if 65 <= value <= 90 else value
-
-
-def index_of_bytes(data: bytes, needle: bytes, start: int = 0) -> int:
-    if not needle or start >= len(data):
-        return -1
-    return data.find(needle, max(0, start))
 
 
 def index_of_ascii_fold(data: bytes, needle: str, start: int = 0) -> int:

@@ -267,10 +267,6 @@ def validate(data, filename="file.bin", content_type=None, policy=None):
     return validate_upload({"bytes": data, "filename": filename, "content_type": content_type}, policy)
 
 
-def finding_codes(result):
-    return [item.code for item in result.findings]
-
-
 def has_finding(result, code):
     return any(item.code == code for item in result.findings)
 

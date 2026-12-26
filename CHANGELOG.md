@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 - 2026-12-26
+
+- The size of classic TIFF pictures is read from their directories, in either byte order, with several pages and with tiles. The widest and the tallest page or tile count for `max_width`, `max_height` and `max_pixels`, even when they are on different pages. Before, every classic TIFF was refused with `FILECAGE_DIMENSIONS_UNREADABLE` unless `enforce_image_dimensions` was off.
+- Files with more than 64 pages, broken or circular directories, or a depth other than 1 are still refused as unreadable. BigTIFF files are still refused with `FILECAGE_UNRECOGNIZED_TYPE`.
+- TIFF pictures are searched for embedded programs, ZIP archives and web scripts.
+
 ## 1.1.2 - 2026-12-24
 
 - Raster images are scanned over the whole file, with signatures that carry enough fixed bits that chance cannot produce them inside compressed picture data. What 1.1.1 refused for a real reason stays refused.

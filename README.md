@@ -307,7 +307,7 @@ and 4096 entries in total along the main directory chain. Each directory must
 provide one width and one height as single SHORT or LONG values. When present,
 tile width and height must also form a valid pair. Directories can start at
 odd byte offsets. Overlapping, cyclic, incomplete, or over-limit chains return
-`None`. The largest width and largest height across pages and tiles determine
+`None`, and so do volumetric files with a depth other than 1. The largest width and largest height across pages and tiles determine
 the pixel count, even if they occur on different pages. The parser does not
 follow SubIFDs or support BigTIFF.
 

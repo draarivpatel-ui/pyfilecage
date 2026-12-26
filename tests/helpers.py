@@ -42,7 +42,7 @@ def u64le_bytes(value):
     return struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF)
 
 
-def tiff(width=1, height=1, *, order="<", kind=3, next_ifd=0, tile=None):
+def tiff(width=1, height=1, *, order="<", kind=3, next_ifd=0, tile=None, extra=()):
     def field(tag, value):
         inline = struct.pack(order + ("Hxx" if kind == 3 else "I"), value)
         return struct.pack(order + "HHI", tag, kind, 1) + inline
@@ -51,6 +51,7 @@ def tiff(width=1, height=1, *, order="<", kind=3, next_ifd=0, tile=None):
     entries = [field(256, width), field(257, height)]
     if tile is not None:
         entries.extend((field(322, tile[0]), field(323, tile[1])))
+    entries.extend(field(tag, value) for tag, value in extra)
     return (magic + struct.pack(order + "HIH", 42, 8, len(entries))
             + b"".join(entries) + struct.pack(order + "I", next_ifd))
 

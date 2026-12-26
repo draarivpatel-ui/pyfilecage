@@ -239,6 +239,12 @@ class TiffDimensionsTest(unittest.TestCase):
         self.assertIsNone(inspect_image_dimensions(missing_tile_length))
         self.assertIsNone(inspect_image_dimensions(tiff(tile=(0, 16))))
 
+    def test_depth_other_than_one_is_refused(self):
+        for tag in (32997, 32998):  # ImageDepth and TileDepth
+            self.assertIsNotNone(inspect_image_dimensions(tiff(16, 16, tile=(16, 16), extra=[(tag, 1)])))
+            deep = tiff(16, 16, order=">", kind=4, tile=(16, 16), extra=[(tag, 64)])
+            self.assertIsNone(inspect_image_dimensions(deep))
+
     def test_all_directories_contribute_to_limits(self):
         data = tiff(3, 9, next_ifd=38) + tiff(10, 4)[8:]
         size = inspect_image_dimensions(data)

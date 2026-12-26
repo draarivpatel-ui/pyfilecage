@@ -217,7 +217,8 @@ def parse_tiff_dimensions(data: bytes) -> Optional[ImageDimensions]:
         values = {}
         for entry in range(offset + 2, next_pointer, 12):
             tag = read16(data, entry)
-            if tag not in (256, 257, 322, 323):  # ImageWidth/Length, TileWidth/Length
+            # ImageWidth/Length, TileWidth/Length, ImageDepth, TileDepth
+            if tag not in (256, 257, 322, 323, 32997, 32998):
                 continue
             kind = read16(data, entry + 2)
             if tag in values or kind not in (3, 4) or read32(data, entry + 4) != 1:
@@ -225,6 +226,9 @@ def parse_tiff_dimensions(data: bytes) -> Optional[ImageDimensions]:
             # A single SHORT or LONG fits inline in the four-byte value field.
             value = read16(data, entry + 8) if kind == 3 else read32(data, entry + 8)
             if value <= 0 or value > _INT32_MAX:
+                return None
+            # Depth multiplies the decoded size, which a flat pixel count cannot show.
+            if tag in (32997, 32998) and value != 1:
                 return None
             values[tag] = value
 

@@ -2,7 +2,7 @@
 
 ## 1.2.2 - 2026-12-28
 
-- On Windows, `validate_file_path` refuses a path to a file that ends with `/` or `/.`, such as `picture.png/.`, as it already does on Linux and macOS. Windows drops that ending and opened `picture.png`.
+- On Windows, `validate_file_path` refuses a path to a file that ends with `/.`, such as `picture.png/.`, as it already does on Linux and macOS. Windows drops that ending, so `picture.png` was opened.
 
 ## 1.2.1 - 2026-12-28
 

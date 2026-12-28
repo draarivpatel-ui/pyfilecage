@@ -599,7 +599,7 @@ def validate_file_path(file_path: Any, policy: Any = None) -> ValidationResult:
             ):
                 return _path_failure(path_value, normalized_policy, [make_finding(ERROR["PATH_IO_ERROR"], "file changed while it was being validated", {"actual": "identity-change"})], opened_stat.st_size)
 
-        # A path that ends with a separator, or with a separator and a dot, names a folder. Windows opens the file before it.
+        # A path that ends with a separator, or with a separator and a dot, names a folder. Windows ignores the dot and opens the file.
         tail = path_value.replace("/", os.sep) if os.name == "nt" else path_value
         trailing_separator = len(tail) > 1 and tail.endswith((os.sep, os.sep + "."))
         result = _validate_opened_file(

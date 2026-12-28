@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2 - 2026-12-28
+
+- On Windows, `validate_file_path` refuses a path to a file that ends with `/.`, such as `picture.png/.`, as it already does on Linux and macOS. Windows drops that ending, so `picture.png` was opened.
+
 ## 1.2.1 - 2026-12-28
 
 - `validate_file_path` and `pyfilecage inspect` work on Windows. The file was opened as text there, which changes line ends and stops at the byte 0x1A. Every PNG has both in its first eight bytes, so every PNG, and any other file with one of the two, was refused with `FILECAGE_PATH_IO_ERROR`. No file was accepted that should have been refused, because a read that is shorter than the file never passes.

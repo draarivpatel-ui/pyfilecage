@@ -1,3 +1,4 @@
+import os
 import struct
 import tempfile
 import unittest
@@ -36,6 +37,16 @@ class ReadAsBytesTests(unittest.TestCase):
             result = validate_file_path(path, "images-safe")
         self.assertFalse(result.allowed)
         self.assertNotEqual(result.code, "FILECAGE_PATH_IO_ERROR")
+
+    def test_a_path_that_names_a_folder_does_not_open_the_file_before_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "picture.png"
+            path.write_bytes(PNG)
+            for ending in ("/", "/.", os.sep, os.sep + "."):
+                with self.subTest(ending=ending):
+                    result = validate_file_path(str(path) + ending, {"filename_action": "sanitize", "require_extension": False})
+                    self.assertFalse(result.allowed)
+                    self.assertIsNone(result.sha256)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from .validation import (
     validate_upload,
 )
 
-FILECAGE_VERSION = "1.2.1"
+FILECAGE_VERSION = "1.2.2"
 __version__ = FILECAGE_VERSION
 
 __all__ = [

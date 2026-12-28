@@ -278,6 +278,8 @@ class PathValidationTest(unittest.TestCase):
         self.assertTrue(result.allowed)
 
     def test_executable_mode_rejected(self):
+        if os.name == "nt":
+            self.skipTest("Windows has no executable permission bits, the package skips this check there by design")
         path = self.write("image.png", png(), 0o755)
         result = validate_file_path(path)
         self.assertTrue(has_finding(result, "FILECAGE_EXECUTABLE_TYPE"))
@@ -659,6 +661,8 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("\u202e", out + err)
 
     def test_ansi_neutralized_in_text_output(self):
+        if os.name == "nt":
+            self.skipTest("Windows forbids the ESC byte in file names")
         path = self.write_temp("bad\x1b[31m.png", png())
         code, out, err = self.run_cli(["inspect", str(path)])
         self.assertNotIn("\x1b", out + err)

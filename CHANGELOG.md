@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 - 2026-12-28
+
+- `validate_file_path` and `pyfilecage inspect` work on Windows. The file was opened as text there, which changes line ends and stops at the byte 0x1A. Every PNG has both in its first eight bytes, so every PNG, and any other file with one of the two, was refused with `FILECAGE_PATH_IO_ERROR`. No file was accepted that should have been refused, because a read that is shorter than the file never passes.
+
 ## 1.2.0 - 2026-12-26
 
 - The size of classic TIFF pictures is read from their directories, in either byte order, with several pages and with tiles. The widest and the tallest page or tile count for `max_width`, `max_height` and `max_pixels`, even when they are on different pages. Before, every classic TIFF was refused with `FILECAGE_DIMENSIONS_UNREADABLE` unless `enforce_image_dimensions` was off.

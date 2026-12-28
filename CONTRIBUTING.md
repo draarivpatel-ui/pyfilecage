@@ -20,10 +20,14 @@ and adversarial tests matter more than convenience features.
 ## Local verification
 
 ```sh
+python3 -m pip install -e .
 python3 -m unittest discover -s tests
+python3 -m pip install build
 python3 -m build
 pyfilecage --help
 ```
+
+Without the first line a fresh clone cannot import `pyfilecage`, and the command is missing.
 
 A pull request should state which tests were run and whether the wheel contents
 were checked. The wheel must contain `pyfilecage/py.typed` and must not contain

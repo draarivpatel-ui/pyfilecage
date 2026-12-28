@@ -9,8 +9,8 @@ rejects executable and active content, detects common polyglots, and produces a
 safe storage filename.
 
 The package has no runtime dependencies and does not use `libmagic`, Pillow,
-a subprocess, or a native image decoder. The source checkout contains 868 deterministic
-stdlib `unittest` tests.
+a subprocess, or a native image decoder. Its tests are deterministic and need only the
+standard library too.
 
 ## Install
 

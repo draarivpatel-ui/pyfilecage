@@ -586,7 +586,8 @@ def validate_file_path(file_path: Any, policy: Any = None) -> ValidationResult:
                     }),
                 ], initial_stat.st_size)
 
-            flags = os.O_RDONLY
+            # Without O_BINARY Windows changes line ends and stops at the byte 0x1A, which every PNG has.
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             flags |= getattr(os, "O_NOFOLLOW", 0)
             flags |= getattr(os, "O_NONBLOCK", 0)
             fd = os.open(path_value, flags)

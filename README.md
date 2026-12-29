@@ -255,7 +255,7 @@ allowlist when either the verified MIME type or a compatible extension matches.
 | `allow_unknown_types` | `False` | Permit content that cannot be identified. |
 | `allow_svg` | `False` | Permit SVG after active-content scanning. |
 | `allow_markup` | `False` | Permit inert HTML or XML after active-content scanning. |
-| `allow_archives` | `False` | Permit ZIP, JAR, TAR, GZIP, or ZSTD archive containers. |
+| `allow_archives` | `False` | Permit ZIP, JAR, TAR, GZIP, or ZSTD archive containers. With a preset or an allowlist the archive type must be on that list too. |
 | `allow_pdf_uri` | `False` | Do not treat a PDF `/URI` name as a finding. Other PDF actions remain blocked. |
 | `scan_active_content` | `True` | Scan for active markup, server-side tags, PDF actions, and SVG active content. |
 | `scan_polyglots` | `True` | Scan raster images for ZIP, document, executable, and container signatures and trailing PNG data. |
